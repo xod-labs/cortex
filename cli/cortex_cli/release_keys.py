@@ -19,10 +19,10 @@ import hashlib
 from typing import Dict, Tuple
 
 # id -> (role, the raw 32-byte public key, base64).
-# Empty until the maintainer generates the primary and the backup key and commits their public
-# halves here (ADR-015 §3.1, §4 phase 1). Until then, no release can be drafted: the release
-# workflow finds no primary key to check its signature against.
-KEYS: Dict[str, Tuple[str, str]] = {}
+KEYS: Dict[str, Tuple[str, str]] = {
+    "27b1ede4164f2a69": ("primary", "YDkcXk7yt3S9lYm4DBKDSHqb3/GXZJAL80IQoauKSIk="),
+    "bdf28fc1570e0e21": ("backup", "myKHSpWgEj7mEDP8hrExTQBmImqX6NzhY5zk79UTW1s="),
+}
 
 ROLES = ("primary", "backup")
 

@@ -95,7 +95,6 @@ class SignTests(unittest.TestCase):
                                   "or its secret is not set — bin/setup-release.sh says how to set it")
 
     def test_a_keys_file_without_a_primary_key_signs_nothing(self):
-        # The committed file, until the maintainer's keys are in it.
         self.keys.write_text("KEYS = {}\n", encoding="utf-8")
         self.assert_refused(self.primary, f"{self.keys} holds 0 primary key(s), and should hold one: no signature can be "
                                           "checked")

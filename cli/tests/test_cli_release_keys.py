@@ -38,8 +38,6 @@ def entry(raw, role):
 
 
 class ReleaseKeysTests(unittest.TestCase):
-    # until the maintainer's keys are committed (ADR-015 §3.1)
-    @unittest.expectedFailure
     def test_the_committed_keys_are_one_primary_and_one_backup_named_by_their_ids(self):
         self.assertEqual(problems(release_keys.KEYS), [])
 
