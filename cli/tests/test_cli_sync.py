@@ -7,6 +7,7 @@ build of no release's, ``X.Y.Z-dev.N`` — is older than them, and serves only i
 tests that download skip there.
 """
 
+import contextlib
 import errno
 import io
 import json
@@ -1272,6 +1273,32 @@ class ThemeHintTests(SyncTestCase):
             self.assertIn("note: the theme read was not recorded (cortex.local.toml: not UTF-8 text): the next cortex "
                           "sync says it again\n", err.getvalue())
             self.assertIn("# synced theme: h2g2 ", (project / "cortex.local.toml").read_text(encoding="utf-8"))
+
+    def test_a_record_waits_for_the_lock_another_sync_holds(self):
+        sync, version = in_process()
+        project = self.project(version=version)
+        with mock.patch.dict(os.environ, {"CORTEX_HOME": str(self.home), "CORTEX_NO_REGISTER": "1"}), \
+                mock.patch.object(sync, "LOCK_WAIT", 0.3), contextlib.ExitStack() as held:
+            sync.sync(str(project), None, None, io.StringIO(), io.StringIO())       # records h2g2
+            toml = project / "cortex.toml"
+            toml.write_text(toml.read_text(encoding="utf-8").replace('"h2g2"', '"breaking-bad"'), encoding="utf-8")
+
+            class Other(io.StringIO):       # another sync takes the lock as the hint is said
+                def write(self, text):
+                    if "Theme breaking-bad:" in text:
+                        held.enter_context(sync.project_lock(project, io.StringIO()))
+                    return super().write(text)
+            out, err = Other(), io.StringIO()
+            sync.sync(str(project), None, None, out, err)
+            self.assertIn("Theme breaking-bad: @Saul", out.getvalue())
+            self.assertRegex(err.getvalue(), r"note: the theme read was not recorded \(another cortex sync of .* has "
+                                             r"run for 0\.3 seconds")
+            self.assertIn("# synced theme: h2g2 ", (project / "cortex.local.toml").read_text(encoding="utf-8"))
+            held.close()                    # released: the next sync says it, and records it
+            out = io.StringIO()
+            sync.sync(str(project), None, None, out, io.StringIO())
+            self.assertIn("Theme breaking-bad: @Saul", out.getvalue())
+            self.assertIn("# synced theme: breaking-bad ", (project / "cortex.local.toml").read_text(encoding="utf-8"))
 
     def test_a_hint_not_said_is_not_recorded(self):
         sync, version = in_process()
