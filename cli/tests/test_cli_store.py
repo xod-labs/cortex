@@ -978,6 +978,25 @@ class NetTests(unittest.TestCase):
                     net.check_url(url)
                 self.assertEqual(str(raised.exception), message)
 
+    def test_a_url_with_no_at_is_refused_as_written(self):
+        # #275: masking, and the parser's text left out, are for a URL holding an @ — one with none is
+        # shown as it is, each refusal saying its own reason.
+        only_https = "only https is downloaded from — http only to this machine, for tests"
+        for url, message in (("https:///x", "https:///x: names no host — write it https://host/path"),
+                             ("ftp://host/x", f"ftp://host/x: {only_https}"),
+                             ("http://example.com/x", f"http://example.com/x: {only_https}"),
+                             ("https://[bad/x", "'https://[bad/x': Invalid IPv6 URL")):
+            with self.subTest(url=url):
+                with self.assertRaises(net.DownloadError) as raised:
+                    net.check_url(url)
+                self.assertEqual(str(raised.exception), message)
+        self.assertEqual(net._masked("https://mirror.example/r?next=https://x#y"), "https://mirror.example/r?next=https://x#y")
+        url = "http://127.0.0.1:1/a\n/b"      # check_url's parser drops the newline; http.client refuses it
+        with self.assertRaises(net.DownloadError) as raised:
+            net.get(url, 10, timeout=2)
+        self.assertTrue(str(raised.exception).startswith(f"{url!r}: URL can't contain control characters"),
+                        str(raised.exception))
+
     def test_a_password_cut_by_a_slash_is_never_repeated_by_get(self):
         # #275: a "/", "?" or "#" in the password ends the netloc before its @ — check_url sees no user part,
         # and urllib fails on the "port".
