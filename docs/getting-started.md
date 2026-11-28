@@ -35,7 +35,7 @@ irm https://raw.githubusercontent.com/xod-labs/cortex/main/install.ps1 | iex
 
 - The binary goes into `~/.cortex/bin` (`%USERPROFILE%\.cortex\bin` on Windows). `install.ps1` adds that directory to your user `PATH`; `install.sh` prints the line to add to your shell profile.
 - When another `cortex` command comes first on `PATH`, the scripts install it as `cortex-ai` instead: use that name in the commands below, or force `cortex` with `--name cortex` (`-Name cortex` for `install.ps1`).
-- `cortex self-update` replaces the binary with the latest release's, checked against its `SHA256SUMS` — `cortex self-update X.Y.Z` with that version's. Running a script again works too, and is the only way for a binary before 1.4.0. It replaces the file it runs from, where it is: a binary kept in a directory named after its version — `/opt/cortex-1.4.0/cortex-ai`, say — gets another version under that name. `cortex --version` prints the installed version.
+- `cortex self-update` replaces the binary with the latest release's — `cortex self-update X.Y.Z` with that version's. From 1.10.0 on, a release is installed only when its `SHA256SUMS` is signed by a release key the running binary embeds, and the binary matches it; one before 1.10.0, only when it matches the checksum the running binary embeds for it. Where it comes from does not change what it is checked against. Running a script again works too, and is the only way for a binary before 1.4.0. It replaces the file it runs from, where it is: a binary kept in a directory named after its version — `/opt/cortex-1.4.0/cortex-ai`, say — gets another version under that name. `cortex --version` prints the installed version.
 
 The spec itself lives in the **store**, `~/.cortex/versions/X.Y.Z`: one read-only directory per version, filled on demand — the binary's own version from itself, any other downloaded once and checked against its release's `SHA256SUMS`. `$CORTEX_HOME` moves `~/.cortex` elsewhere.
 
@@ -310,7 +310,7 @@ cortex validate
 
 The Prompt Manager loads `cortex/agents/roles/engineering/lead-backend.md` first — from the directory `spec` names, whatever the sync mode — then layers your overlay on top.
 
-`cortex validate` checks every overlay against the spec the project is synced to; `--service PATH` checks one service only. It exits `0` when clean, `1` on errors, `2` when it cannot run or the arguments are wrong. With `--strict`, warnings fail too — what CI should run, after installing the binary and running `cortex sync --locked`.
+`cortex validate` checks every overlay against the spec the project is synced to, and what every file of `agents/` refers to — a role, a character, a workflow, a spec path that names nothing is `REFERENCE_NOT_FOUND`; `--service PATH` checks one service only. It exits `0` when clean, `1` on errors, `2` when it cannot run or the arguments are wrong. With `--strict`, warnings fail too — what CI should run, after installing the binary and running `cortex sync --locked`.
 
 📖 **Full guide:** [extending-layers.md](extending-layers.md) — covers all four layers, examples, edge cases, and validation.
 
@@ -381,7 +381,7 @@ update_check = false                                          # no question of t
 register = false                                              # a throwaway machine: no registry
 ```
 
-The variables `CORTEX_RELEASES_URL`, `CORTEX_NO_UPDATE_CHECK` and `CORTEX_NO_REGISTER` go over the file, as they always did. A key the file does not know, or a value of the wrong type, is a warning — the rest is read, and no command stops on it.
+The variables `CORTEX_RELEASES_URL`, `CORTEX_NO_UPDATE_CHECK` and `CORTEX_NO_REGISTER` go over the file, as they always did. A mirror serves a release's seven assets, `SHA256SUMS.sig` among them. It can serve a release, not change one: `cortex self-update` checks the binary against a release key the running binary embeds — or, before 1.10.0, against the checksum it embeds for that release — and every spec a binary downloads is one whose checksum it embeds, up to its own version. A spec it does not embed is checked against that host's `SHA256SUMS`, which proves the download whole, not who built it; each command names the host in a note before it downloads. The URL carries no user part — `https://user:pass@host/` is refused: serve the releases where they can be read without credentials. A key the file does not know, or a value of the wrong type, is a warning — the rest is read, and no command stops on it.
 
 `cortex config` prints each setting of the project and of the machine, and where it comes from — a file, a variable, or `default`. `cortex config --locked` leaves your `cortex.local.toml` out: it gives the version and the lock `cortex sync --locked` checks in CI, and what the runtime reads — your own `theme` and `claude_access` still apply to your machine:
 

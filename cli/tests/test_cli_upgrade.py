@@ -118,6 +118,16 @@ class UpgradeTests(UpgradeTestCase):
         self.assertIn(f"Cortex {OWN} is ready. Written: cortex.toml and cortex.lock — in no git work tree", proc.out)
         self.assertEqual(proc.out.count("Project: "), 1)
 
+    def test_two_versions_downloaded_say_their_host_once(self):
+        # #275: the pinned version and the target, both downloaded in one run — one note.
+        project = self.project("9.9.7", synced=False)
+        proc = self.upgrade(project, "9.9.8")
+        self.assert_ok(proc)
+        self.assertTrue((self.home / "versions" / "9.9.7").is_dir())
+        self.assertTrue((self.home / "versions" / "9.9.8").is_dir())
+        self.assertEqual(proc.err.count(f"note: downloading from {self.release.url}, set by CORTEX_RELEASES_URL — "
+                                        "the spec is checked against that host's SHA256SUMS"), 1, proc.err)
+
     def test_to_an_older_version_is_a_downgrade(self):
         project = self.project(OWN)
         proc = self.upgrade(project, "9.9.8")
@@ -321,6 +331,30 @@ class UpgradeTests(UpgradeTestCase):
         self.assertEqual(proc.returncode, 1, proc.out + proc.err)
         self.assertEqual(self.pinned(project), before)
         self.assertIn('version = "9.9.8"', (project / "cortex.lock").read_text(encoding="utf-8"))
+
+    def test_the_upgrade_s_sync_says_whom_to_call_when_the_theme_changed(self):
+        # #397: the theme the last sync recorded is not the one the upgrade's sync reads — said once, as `cortex sync`
+        # says it; the pin moved, then a developer's try, then a plain upgrade of a pin moved by hand.
+        hint = "Theme breaking-bad: @Saul, the prompt manager, takes every request and calls the expert it needs.\n"
+        for args in ((OWN,), ("--local", OWN), ()):
+            with self.subTest(args=args):
+                project = self.project("9.9.8")
+                try:
+                    pin = self.pinned(project)
+                    if not args:
+                        pin = pin.replace('"9.9.8"', f'"{OWN}"')
+                    (project / "cortex.toml").write_text(pin.replace('theme = "h2g2"', 'theme = "breaking-bad"'),
+                                                         encoding="utf-8")
+                    proc = self.upgrade(project, *args)
+                    self.assert_ok(proc)
+                    self.assertEqual(proc.out.count(hint), 1, proc.out)
+                    self.assertIn("# synced theme: breaking-bad ",
+                                  (project / "cortex.local.toml").read_text(encoding="utf-8"))
+                    proc = self.run_cortex(project, "sync")
+                    self.assert_ok(proc)
+                    self.assertNotIn("prompt manager", proc.out)
+                finally:
+                    shutil.rmtree(project)
 
 
 @DOWNLOADS
