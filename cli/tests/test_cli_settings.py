@@ -321,6 +321,37 @@ class MachineFileTests(SettingsTestCase):
         self.assertIn("warning: CORTEX_RELEASES_URL: ftp://mirror.example/r: only https", proc.err)
         self.assertNotIn("a download refuses it", self.cortex(project, "config").err)        # the fake release's
 
+    def test_config_says_a_releases_url_holding_an_at_is_refused_never_repeating_its_password(self):
+        # #275: an @ anywhere is refused first by a download — a password holding /, ? or # ends the host
+        # before its @, so check_url alone sees no user part. cortex config says it, in the same words.
+        project = self.project()
+        for url, shown, password in (("https://ci:Ab3/xYz9@mirror.invalid/cortex", "https://…@mirror.invalid/cortex",
+                                      "Ab3/xYz9"),
+                                     ("https://ci:tok?en@mirror.invalid/cortex", "https://…@mirror.invalid/cortex",
+                                      "tok?en"),
+                                     ("https://ci:p@ss@mirror.invalid/cortex", "https://…@mirror.invalid/cortex",
+                                      "p@ss"),
+                                     ("https://ci:zq9x＠mirror.invalid/cortex", "https://…@mirror.invalid/cortex",
+                                      "zq9x"),
+                                     ("https://mirror.invalid/@org/releases", "https://…@org/releases", None)):
+            with self.subTest(url=url):
+                proc = self.cortex(project, "config", CORTEX_RELEASES_URL=url)
+                self.assert_ok(proc)
+                warning = [line for line in proc.err.splitlines() if "a download refuses it" in line]
+                self.assertEqual(warning, [f"warning: CORTEX_RELEASES_URL: {shown}: a URL with a user part, before @, "
+                                           "is not downloaded from — no credentials are sent: serve the releases "
+                                           "where they can be read without them — a download refuses it"])
+                if password is not None:      # no head of it, and no segment between / ? # on its own
+                    for end in range(2, len(password) + 1):
+                        self.assertNotIn(password[:end], warning[0])
+                    for segment in re.split(r"[/?#]", password):
+                        self.assertNotRegex(warning[0], rf"(?<![A-Za-z0-9]){re.escape(segment)}(?![A-Za-z0-9])")
+        with mock.patch.dict(os.environ, {"CORTEX_RELEASES_URL": "https://ci:Ab3/xYz9@mirror.invalid/cortex"}), \
+                mock.patch.object(store, "cortex_home", self.home):     # what a download says, in the same words
+            with self.assertRaisesRegex(store.StoreError, "^CORTEX_RELEASES_URL: https://…@mirror.invalid/cortex: a URL "
+                                        "with a user part"):
+                store.releases_url()
+
     def test_register_and_update_check_off_in_the_file(self):
         self.machine("register = false\nupdate_check = false\n")
         project = self.project()
