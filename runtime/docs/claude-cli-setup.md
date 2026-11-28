@@ -74,8 +74,8 @@ persisted run/audit. A second call on the same `subject` while `awaiting-human` 
 
 ## How autonomy maps to CLI tools
 
-Per-request `autonomy` (action kinds) becomes the CLI's `--allowedTools` — this is how gating
-is enforced in this backend (the CLI owns the loop + its own tools):
+Per-request `autonomy` (action kinds) becomes the CLI's `--allowedTools` — this is how the write
+tools are gated in this backend (the CLI owns the loop + its own tools):
 
 | Autonomy action | CLI tools allowed |
 |---|---|
