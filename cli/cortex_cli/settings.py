@@ -83,8 +83,11 @@ def _refused_url(found: cascade.Resolution) -> Optional[str]:
     error: ``cortex config`` prints every setting, and ``cortex config version`` is read in CI."""
     if "releases_url" not in found:
         return None
+    url = str(found.value("releases_url")).rstrip("/")
+    if "@" in url:      # refused first by store.releases_url: a password holding /, ? or # (#275)
+        return f"{found['releases_url'].origin}: {net._masked(url)}: {net.USER_PART} — a download refuses it"
     try:
-        net.check_url(str(found.value("releases_url")).rstrip("/"))
+        net.check_url(url)
     except net.DownloadError as error:
         return f"{found['releases_url'].origin}: {error} — a download refuses it"
     return None
