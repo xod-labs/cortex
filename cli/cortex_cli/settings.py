@@ -84,7 +84,7 @@ def _refused_url(found: cascade.Resolution) -> Optional[str]:
     if "releases_url" not in found:
         return None
     url = str(found.value("releases_url")).rstrip("/")
-    if "@" in url:      # refused first by store.releases_url: a password holding /, ? or # (#275)
+    if net.has_at(url):      # refused first by store.releases_url: a password holding /, ? or # (#275)
         return f"{found['releases_url'].origin}: {net._masked(url)}: {net.USER_PART} — a download refuses it"
     try:
         net.check_url(url)

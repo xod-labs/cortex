@@ -71,7 +71,7 @@ def releases_url() -> str:
     would be repeated by a note or an error, the parser's own included (#275)."""
     found = machine.setting(cortex_home, "releases_url")
     url = str(found.value).rstrip("/")
-    if "@" in url:
+    if net.has_at(url):
         raise StoreError(f"{found.origin}: {net._masked(url)}: {net.USER_PART}")
     try:
         net.check_url(url)

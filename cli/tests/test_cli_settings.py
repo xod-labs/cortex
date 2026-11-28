@@ -329,6 +329,10 @@ class MachineFileTests(SettingsTestCase):
                                       "Ab3/xYz9"),
                                      ("https://ci:tok?en@mirror.invalid/cortex", "https://…@mirror.invalid/cortex",
                                       "tok?en"),
+                                     ("https://ci:p@ss@mirror.invalid/cortex", "https://…@mirror.invalid/cortex",
+                                      "p@ss"),
+                                     ("https://ci:zq9x＠mirror.invalid/cortex", "https://…@mirror.invalid/cortex",
+                                      "zq9x"),
                                      ("https://mirror.invalid/@org/releases", "https://…@org/releases", None)):
             with self.subTest(url=url):
                 proc = self.cortex(project, "config", CORTEX_RELEASES_URL=url)

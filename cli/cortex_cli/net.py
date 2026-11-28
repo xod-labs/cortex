@@ -17,6 +17,7 @@ import http.client
 import os
 import re
 import ssl
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -67,11 +68,17 @@ def ssl_context() -> ssl.SSLContext:
     return context
 
 
+def has_at(url: str) -> bool:
+    """Whether ``url`` holds an @ — a fullwidth one, which the parser reads as @, included (#275)."""
+    return "@" in unicodedata.normalize("NFKC", url)
+
+
 def _masked(url: str) -> str:
     """``url`` with what comes before its last @ masked, scheme kept — a user part it may carry
-    never repeated, however malformed the URL (#275)."""
-    if "@" not in url:
+    never repeated, however malformed the URL, a fullwidth @ read as one (#275)."""
+    if not has_at(url):
         return url
+    url = unicodedata.normalize("NFKC", url)
     scheme = re.match(r"[A-Za-z][A-Za-z0-9+.-]*://", url)     # a scheme of its own, not a later "://"
     return (scheme.group(0) if scheme else "") + "…@" + url.rpartition("@")[2]
 
@@ -88,7 +95,7 @@ def check_url(url: str) -> None:
         parts = urllib.parse.urlsplit(url)
         host = parts.hostname
     except ValueError as error:
-        raise DownloadError(f"{_masked(url)!r}: {'not a URL that can be read' if '@' in url else error}")
+        raise DownloadError(f"{_masked(url)!r}: {'not a URL that can be read' if has_at(url) else error}")
     if "@" in parts.netloc:
         raise DownloadError(f"{_masked(url)}: {USER_PART}")
     if parts.scheme in ("https", "http") and not host:
@@ -126,7 +133,7 @@ def get(url: str, max_bytes: int, timeout: float = TIMEOUT, redirects: Optional[
         reason = getattr(error, "reason", error)
         raise DownloadError(f"{_masked(url)}: {reason}")
     except (ValueError, http.client.HTTPException) as error:   # InvalidURL: a control character in it
-        reason = "not a URL that can be read" if "@" in url else error    # "nonnumeric port": a password cut by /
+        reason = "not a URL that can be read" if has_at(url) else error    # "nonnumeric port": a password cut by /
         raise DownloadError(f"{_masked(url)!r}: {reason}")
     if len(data) > max_bytes:
         raise DownloadError(f"{_masked(url)}: larger than {max_bytes} bytes")

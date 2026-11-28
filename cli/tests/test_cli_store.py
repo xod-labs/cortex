@@ -951,6 +951,7 @@ class NetTests(unittest.TestCase):
         # #275: the scheme forgotten, or a URL urllib cannot parse — refused before its user part is seen.
         for url, shown in (("user:secret@mirror.example/r", "…@mirror.example/r"),
                            ("user:sec@ret@host/r", "…@host/r"),
+                           ("https://ci:secret＠host/r", "https://…@host/r"),
                            ("https://user:secret@[bad/r", "https://…@[bad/r"),
                            ("user:secret@host/r?next=https://x", "…@host/r?next=https://x"),
                            ("user:secret@host/r#https://x", "…@host/r#https://x"),
@@ -972,7 +973,9 @@ class NetTests(unittest.TestCase):
                  "https://…@mirror.invalid/cortex: " + net.USER_PART),
                 ("https://ci:pw＃x@mirror.invalid/cortex",
                  "'https://…@mirror.invalid/cortex': not a URL that can be read"),
-                ("https://ci:Q[@3]#x@[::1]/cortex", "'https://…@[::1]/cortex': not a URL that can be read")):
+                ("https://ci:Q[@3]#x@[::1]/cortex", "'https://…@[::1]/cortex': not a URL that can be read"),
+                ("https://ci:secret＠mirror.invalid/cortex",
+                 "'https://…@mirror.invalid/cortex': not a URL that can be read")):
             with self.subTest(url=url):
                 with self.assertRaises(net.DownloadError) as raised:
                     net.check_url(url)
