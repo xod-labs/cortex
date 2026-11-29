@@ -76,6 +76,8 @@ class Hit:
 class Embedder(Protocol):
     model_id: str                # stable and versioned: "fastembed:<model>", "openai-compatible:<host>/<model>"
     dimension: int
+    window: int                  # the most tokens a text may hold before the model truncates it
+    def split(self, text: str, *, overlap: int) -> list[str]: ...   # pieces of at most `window` tokens
     def embed_documents(self, texts: Sequence[str]) -> list[tuple[float, ...]]: ...
     def embed_query(self, text: str) -> tuple[float, ...]: ...
 
@@ -95,6 +97,7 @@ class VectorStore(Protocol):
     def drop_collection(self, name: str) -> None: ...
 ```
 
+- **An `Embedder` splits by its own tokens.** `split` counts with the model's tokenizer; an embedder without one — an external endpoint — counts four characters a token, against the window its configuration gives.
 - **Documents and queries embed apart.** Multilingual models of the e5 family want a prefix that differs (`query:`, `passage:`); an `Embedder` hides it.
 - **A `Filter`** is the common denominator: equality on a keyword field, membership in a list (`any_of`), and their conjunction. Nothing else — no range, no full text, no negation, no null in 1.11.0: a field that may be empty holds `""`, which a filter matches like any value. Each backend translates it; pgvector would to a `WHERE`, Chroma to its `where`.
 - **A `Query`** holds a dense vector, and a sparse one when the store has `hybrid`. A store without it searches the dense one and says so in each hit (`score == dense_score`).
@@ -133,12 +136,12 @@ The data folder is `CORTEX_MEMORY_HOME`, by default `memory/` in Cortex's store 
   None needs a registry entry: ADR-011's names are per machine.
 - **The docs roots** are the `docs/` folder of each source that has one, unless `CORTEX_MEMORY_DOCS` (or `--docs`, several joined by the system's path separator) names others. #431 turns it into a key.
 
-- **A chunk is a markdown section**: split at headings; a section longer than 1,500 characters split again, with a 200-character overlap; a short one kept whole. The budget is fixed, not the embedder's: the client that chunks does not always know the model that embeds (§3.8). Each chunk carries its heading path in front of its text, so a section reads alone. The bench checks the budget against each candidate model's window (§3.6).
-- **The payload** of each chunk: `kind` (`document`), `source`, `ref` (the branch indexed, `""` locally), `layer` (`spec`, `team`, `service`, `developer`, `docs`), `service` (its alias, or `""`), `path` (relative to its source), `heading`, `text`, `spec_version`, `hash` (SHA-256 of the text), `indexed_at`. `kind`, `source`, `ref`, `layer` and `service` are indexed fields where the store has `payload_index`; `source` is the tenant field on a server.
-- **A point's id** is a UUID v5 of `source`, `ref`, `path`, heading path and ordinal: the same section keeps its id across runs and clones.
-- **Indexing is incremental.** A chunk whose `hash` did not change is not embedded again; the points of a section or a file that is gone — from the working tree locally, from the ref's tree on a server — are deleted. A full rebuild is `cortex-memory index --rebuild`.
+- **A client sends sections; the service chunks them.** A client splits a markdown file at its headings and sends each section with its heading path and its hash. The service, which alone knows the model that embeds — locally as on a server — splits each section with that embedder's `split`, to the model's window — 128 tokens for both `paraphrase-multilingual` models, 512 for `multilingual-e5-large` — with an overlap of an eighth of it, and puts the heading path in front of each chunk, so that it reads alone. A section of one chunk is the common case.
+- **The payload** of each chunk: `kind` (`document`), `source`, `ref` (the branch indexed, `""` locally), `layer` (`spec`, `team`, `service`, `developer`, `docs`), `service` (its alias, or `""`), `path` (relative to its source), `heading`, `chunk` (its ordinal in the section), `text` (the chunk's), `spec_version`, `hash` (SHA-256 of the section's text), `indexed_at`. `kind`, `source`, `ref`, `layer` and `service` are indexed fields where the store has `payload_index`; `source` is the tenant field on a server.
+- **A point's id** is a UUID v5 of `source`, `ref`, `path`, heading path, ordinal and `chunk`: the same section keeps its ids across runs and clones.
+- **Indexing is incremental.** A section whose `hash` did not change is neither sent nor embedded again; the points of a section or a file that is gone — from the working tree locally, from the ref's tree on a server — are deleted. A full rebuild is `cortex-memory index --rebuild`.
 - **A server holds committed text only.** Pushed to a server, the `developer` layer is never sent: a developer's own `project-overview.md` and `project-context.md` stay on their machine, as memories stay private until #39 and #430 say otherwise. The server holds one ref per source — `CORTEX_MEMORY_REF`, by default its remote's default branch — and `index` pushes a source only from a clean checkout of that ref, and skips the others with a line saying why. A local source is never pushed. Two developers who push the same commit push the same ids and hashes: they converge, and neither deletes what the other holds.
-- **A collection** is named `cortex_documents__<model slug>`, records its `model_id` and dimension, and holds one model's vectors. Changing the model creates a new collection and rebuilds it from the files; the old one is listed by `cortex-memory status` and dropped by `cortex-memory index --drop-stale`.
+- **A collection** is named `cortex_documents__<model slug>`, records its `model_id` and dimension, and holds one model's vectors. Changing the model creates a new collection, which the service fills by chunking again the sections it is sent: locally from the files, on a server from the next push of each source; the old one is listed by `cortex-memory status` and dropped by `cortex-memory index --drop-stale`.
 
 ### 3.5 qdrant
 
@@ -196,7 +199,7 @@ Run without a tool: `uvx --from xodlabs-cortex-memory cortex-memory …`, or `pi
 | `CORTEX_MEMORY_URL` | a server: when set, every command is its client, and nothing local starts |
 | `CORTEX_MEMORY_TOKEN`, `CORTEX_MEMORY_INDEX_TOKEN` | a server's read token and its index token (below) |
 | `CORTEX_MEMORY_EMBEDDER` | `local`, the default, or `openai-compatible` |
-| `CORTEX_MEMORY_EMBEDDER_URL`, `CORTEX_MEMORY_EMBEDDER_MODEL`, `CORTEX_MEMORY_EMBEDDER_KEY_ENV` | the external embedder, and the name of the variable holding its key |
+| `CORTEX_MEMORY_EMBEDDER_URL`, `CORTEX_MEMORY_EMBEDDER_MODEL`, `CORTEX_MEMORY_EMBEDDER_WINDOW`, `CORTEX_MEMORY_EMBEDDER_KEY_ENV` | the external embedder, its window in tokens (512 by default), and the name of the variable holding its key |
 | `CORTEX_MEMORY_MODELS` | a folder of models, for a machine with no network |
 | `CORTEX_MEMORY_QDRANT_URL`, `CORTEX_MEMORY_QDRANT_KEY_ENV` | a qdrant server behind the service, and the name of the variable holding its key |
 
@@ -207,7 +210,7 @@ Each has a flag of the same name, but for the tokens and keys: a flag would show
 - **MCP**, streamable HTTP at `/mcp`, the tools an agent sees. Nothing an agent sees writes:
   - `search(query, sources, limit = 8, layer = [], service = null)` — `sources` the identities to search in (§3.4); `limit` at most 50; `layer` a list of §3.4's layers; `service` an alias, or `""` for chunks of no service. It returns the hits, each with `text`, `source`, `path`, `heading`, `layer`, `service`, `spec_version`, `score` and `dense_score`.
   - `status(sources = [])` — the version, the API version, the model, and per source its points per layer and its last indexing.
-- **An indexing API**, JSON at `/v1/`: list a source's files with their hashes, upsert chunks as text, delete a file. `cortex-memory index` pushes only what changed. Agents never see it.
+- **An indexing API**, JSON at `/v1/`: list a source's files with their hashes, upsert sections as text, delete a file. `cortex-memory index` pushes only what changed. Agents never see it.
 
 **Its life, locally.** Every command but `serve` — `index`, `search`, `status`, `mcp` — joins the local service through `service.json`, and starts it, detached, when none answers. `cortex-memory mcp` is a relay: stdio on one side, the service on the other, so an IDE holding it open never holds the store. A `service.json` whose process is gone, or whose service does not answer `status` with the token and the instance id it records, is stale: it is removed, and a service started. The service stops after 30 minutes without a request; the next command starts it again. #431's `cortex mcp` reuses this lifecycle as it is.
 
@@ -232,7 +235,7 @@ The bench is how every choice of this record is made, and how the next records a
 - **A gold set**, `memory/bench/gold.jsonl`, drawn from this repository: at least 80 questions, in French and in English, each naming the sections that answer it (`path` and heading) and a reference answer of a few lines. Written by hand, reviewed like code; a question whose answer moves follows it.
 - **Retrieval**, deterministic: recall@5, recall@10 and MRR for a retriever, plus the time to index and to query, and the size on disk. Two baselines frame it: **today's**, what an agent finds by name — the stem match of the runtime, a lexical BM25 in the standard library — and **perfect retrieval**, recall 1 by construction, which the answers level uses.
 - **Answers**, optional (`--answers`), run by hand, never in CI: a model answers each question three ways — with no context, with the gold sections, with what the retriever returned — and is judged against the reference answers. These are MeMo's two bounds: the retriever's score is placed between them.
-- **Results** are a table in `docs/memory/bench.md`: the date, the commit, the models, each number measured. A release that changes the default model, the fusion or the chunk budget records a new line, and the reason.
+- **Results** are a table in `docs/memory/bench.md`: the date, the commit, the models, each number measured. A release that changes the default model, the fusion or the overlap records a new line, and the reason.
 - CI runs the bench on the test embedder, to keep the harness working. The real models run by dispatch (`memory-bench`), on Linux.
 
 ### 3.10 Distribution and versions
@@ -258,7 +261,7 @@ The gold set; the harness, which measures any retriever given as `(query, k) →
 
 ### Phase 2 — The interfaces
 
-`cortex_core.vectors`: the protocols, the dataclasses, the filter, `InMemoryVectorStore`; the test embedder; the contract suite; the chunker and the indexer of §3.4, over the reference store. **Accepted when** the reference store passes the contract suite, the core still imports the standard library only, an index of this repository rebuilt twice gives the same ids, and an unchanged file is not embedded again.
+`cortex_core.vectors`: the protocols, the dataclasses, the filter, `InMemoryVectorStore`; the test embedder; the contract suite; the section splitter, the chunker and the indexer of §3.4, over the reference store. **Accepted when** the reference store passes the contract suite, the core still imports the standard library only, an index of this repository rebuilt twice gives the same ids, and an unchanged file is not embedded again.
 
 ### Phase 3 — qdrant and the embedders
 
