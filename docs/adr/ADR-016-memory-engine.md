@@ -13,10 +13,10 @@
 | Phases | M (2) | four phases: the bench, the interfaces, qdrant and the embedders, the component |
 | Public surface | L (3) | the `cortex-memory` command and its six subcommands, its environment variables, the service's MCP tools and indexing API, the image, two distributions on PyPI |
 | User files Cortex writes | S (1) | none: the engine writes only its own data folder |
-| Environment matrix | L (3) | the three systems, embedded or server, the image, and both workspace flavours — a root in git, or a root in none whose team folder and services are repositories of their own (ADR-006) |
+| Environment matrix | M (2) | the three systems, embedded or server, the image — and, since the first review, both workspace flavours (below) |
 | Existing ADRs touched | M (2) | ADR-003; ADR-007, whose distribution gets a real version; ADR-009, whose release gate checks the distributions' versions, and whose published release triggers a publication to PyPI and to a registry |
 
-**11 — M.** Budget: 3 review passes, 2 counter-review rounds each, 60 commits. It is the only record of 1.11.0: the release's size is the record's.
+**10 — M.** Budget: 3 review passes, 2 counter-review rounds each, 60 commits. It is the only record of 1.11.0: the release's size is the record's. The first review brought in both workspace flavours — a root in git, or a root in none whose team folder and services are repositories of their own (ADR-006): the matrix would now score L, and the total 11, still M. The size does not move once the first review started ([§10.1](../process/adr-implementation.md#101-the-size)); the difference is recorded at closing (§10.5).
 
 Split: done before this text. #38 whole — the engine, `cortex mcp`, the `memory.*` keys, the registration in each tool, `cortex search` — scored **15 — L**. The contributor who carries it split it on 2026-11-29 into two records, as #98 was: this one, the engine, and the entry, #431 (1.12.0). The cut follows the code: the binary refuses a key it does not know, so whatever reaches the configuration cascade changes the binary, ADR-013 and the tools' files; the engine changes none of them.
 
