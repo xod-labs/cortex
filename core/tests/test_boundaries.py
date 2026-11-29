@@ -182,5 +182,44 @@ class TestLayoutTests(unittest.TestCase):
             self.assertIn(path, paths)
 
 
+
+class VectorsStayOutOfTheCommandTests(unittest.TestCase):
+    """ADR-016 §3.10 — the memory engine's interfaces live in the core, and the ``cortex`` binary
+    never loads them: ``cortex_core/__init__.py`` does not import ``cortex_core.vectors``, and
+    the command imports nothing of it."""
+
+    CLI_PKG = Path(__file__).resolve().parents[2] / "cli"
+
+    @staticmethod
+    def vectors_imports(source: str):
+        found = []
+        for node in ast.walk(ast.parse(source)):
+            if isinstance(node, ast.Import):
+                found += [a.name for a in node.names if a.name.startswith("cortex_core.vectors")]
+            elif isinstance(node, ast.ImportFrom):
+                module = node.module or ""
+                if module.startswith("cortex_core.vectors") or module == "vectors" or (
+                        module in ("cortex_core", "") and any(a.name == "vectors" for a in node.names)):
+                    found.append(module or ".")
+        return found
+
+    def test_the_package_does_not_import_vectors(self):
+        init = (CORE_PKG / "__init__.py").read_text(encoding="utf-8")
+        self.assertEqual(self.vectors_imports(init), [])
+
+    def test_the_command_imports_nothing_of_vectors(self):
+        offenders = [
+            f"{py.relative_to(self.CLI_PKG)}"
+            for py in sorted(self.CLI_PKG.rglob("*.py"))
+            if self.vectors_imports(py.read_text(encoding="utf-8"))
+        ]
+        self.assertEqual(offenders, [], "the cortex command must not load the memory engine (ADR-016 §3.10)")
+
+    def test_the_guard_can_fail(self):
+        self.assertTrue(self.vectors_imports("from cortex_core.vectors import Hit"))
+        self.assertTrue(self.vectors_imports("from . import vectors"))
+        self.assertTrue(self.vectors_imports("import cortex_core.vectors"))
+        self.assertFalse(self.vectors_imports("from cortex_core import resolver"))
+
 if __name__ == "__main__":
     unittest.main()

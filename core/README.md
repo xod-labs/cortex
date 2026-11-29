@@ -12,6 +12,10 @@ The [runtime](../runtime/README.md) and the [`cortex` command](../cli/README.md)
 - **Standard library only, Python 3.11 or later.** It runs from source with nothing installed —
   the runtime and the tests use it so — and the `cortex` binary embeds nothing else.
 - **It never imports the runtime.** A test fails if it does.
+- **`cortex_core.vectors`** holds the memory engine's interfaces — `VectorStore`, `Embedder`,
+  `SparseEncoder` — and `InMemoryVectorStore`, the reference store that specifies them
+  ([ADR-016](../docs/adr/ADR-016-memory-engine.md) §3.1, §3.2). The package does not import it,
+  and a test holds that the `cortex` command never does: the binary does not carry it.
 
 ```bash
 cd core && python3 -m unittest discover -s tests   # nothing to install

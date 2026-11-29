@@ -1,7 +1,8 @@
 name: memory tests
 
-# The memory engine's bench (ADR-016 §3.9). Its gold set names sections of the spec and the docs,
-# so a change to them runs it too: a question whose answer moves must follow it.
+# The memory engine (ADR-016): its bench (§3.9), the reference store and its contract suite (§3.2),
+# the indexer (§3.4). The gold set names sections of the spec and the docs, so a change to them runs
+# it too: a question whose answer moves must follow it.
 on:
   push:
     branches: [main, "release/**", "[0-9]+.x"]     # a pull request's branch runs as a pull request, once
@@ -33,9 +34,11 @@ jobs:
         with:
           base: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
           head: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha || github.sha }}
-          # the component, and the corpus its gold set names; the action that says what changed
+          # the component, the core whose interfaces it implements, and the corpus its gold set
+          # names; the action that says what changed
           paths: |
             memory/**
+            core/**
             agents/**
             docs/**
             project-overview.md
@@ -65,8 +68,9 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
-      # Phase 1 is standard library only: the bench runs from source, nothing installed.
-      - name: Run the bench's suite, and check the gold set
+      # Standard library only so far: the bench, the reference store and the indexer run from
+      # source, the core beside them, nothing installed.
+      - name: Run the component's suite, and check the gold set
         working-directory: memory
         run: |
           python3 --version

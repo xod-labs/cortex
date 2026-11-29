@@ -1,0 +1,216 @@
+"""The contract every VectorStore and Embedder keeps (ADR-016 §3.2).
+
+Parametrized over every backend: a new one is accepted when it passes this suite, nothing else.
+Phase 2 has the reference store alone; phase 3 adds qdrant's three modes to ``BACKENDS``.
+"""
+
+import math
+import sys
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(ROOT / "memory"))
+sys.path.insert(0, str(ROOT / "core"))
+
+from cortex_core.vectors import (RRF_K, Filter, InMemoryVectorStore, Match, Point, Query,  # noqa: E402
+                                 SparseVector, VectorStore, VectorStoreError, cosine, list_depth)
+from cortex_memory.chunking import chunk_section                                         # noqa: E402
+from cortex_memory.testing import HashEmbedder, HashSparseEncoder                         # noqa: E402
+
+# Each backend: a name, and a factory giving an empty store.
+BACKENDS = [("in-memory", InMemoryVectorStore)]
+# Each embedder with a tokenizer, for the window's contract.
+EMBEDDERS = [("hash-128", lambda: HashEmbedder(window=128)), ("hash-512", lambda: HashEmbedder(window=512))]
+
+EMBEDDER = HashEmbedder(dimension=32)
+SPARSE = HashSparseEncoder()
+TEXTS = {
+    "a": "The release gate checks each distribution's version.",
+    "b": "A team's folder holds roles, capabilities and workflows.",
+    "c": "cortex sync reads the spec from the store.",
+    "d": "Le dossier de l'équipe contient les rôles — et ✓ les capacités.",  # english-check:ignore — a Unicode payload, on purpose
+    "e": "The release gate refuses a version PyPI already holds.",
+}
+
+
+def point(pid, text, **payload):
+    return Point(pid, EMBEDDER.embed_query(text), SPARSE.encode_documents([text])[0],
+                 {"text": text, "kind": "document", **payload})
+
+
+class Contract:
+    """Mixed into one TestCase per backend."""
+
+    factory = None
+
+    def setUp(self):
+        self.store = self.factory()
+        self.store.ensure_collection("c", model_id=EMBEDDER.model_id, dimension=EMBEDDER.dimension, sparse=True)
+        self.store.upsert("c", [point(k, t, source="s1" if k < "d" else "s2", n=i, flag=i % 2 == 0)
+                                for i, (k, t) in enumerate(sorted(TEXTS.items()))])
+
+    def query(self, text, sparse=True):
+        return Query(EMBEDDER.embed_query(text), SPARSE.encode_query(text) if sparse else None)
+
+    def test_is_a_vector_store(self):
+        self.assertIsInstance(self.store, VectorStore)
+
+    def test_upsert_is_idempotent(self):
+        self.store.upsert("c", [point("a", TEXTS["a"], source="s1", n=0, flag=True)])
+        self.assertEqual(self.store.count("c"), len(TEXTS))
+
+    def test_upsert_replaces_the_payload(self):
+        self.store.upsert("c", [point("a", TEXTS["a"], source="s9", n=0, flag=True)])
+        self.assertEqual(self.store.count("c", Filter((Match("source", "s9"),))), 1)
+
+    def test_dense_order_and_ties(self):
+        self.store.upsert("c", [point("z", TEXTS["c"], source="s1"), point("y", TEXTS["c"], source="s1")])
+        hits = self.store.search("c", self.query(TEXTS["c"], sparse=False), limit=3)
+        self.assertEqual([h.id for h in hits], ["c", "y", "z"], "equal scores break ties by id")
+        scores = [h.score for h in self.store.search("c", self.query("release", sparse=False), limit=5)]
+        self.assertEqual(scores, sorted(scores, reverse=True))
+
+    def test_a_dense_query_scores_its_cosine(self):
+        for hit in self.store.search("c", self.query("release gate", sparse=False), limit=5):
+            self.assertEqual(hit.score, hit.dense_score)
+            self.assertIsNone(hit.sparse_rank)
+            self.assertIsNone(hit.sparse_score)
+
+    def test_dense_score_is_the_cosine_on_every_hybrid_hit(self):
+        q = self.query("release gate version")
+        for hit in self.store.search("c", q, limit=5):
+            expected = cosine(q.dense, EMBEDDER.embed_query(hit.payload["text"]))
+            self.assertAlmostEqual(hit.dense_score, expected, places=9)
+
+    def test_hybrid_fuses_by_reciprocal_rank(self):
+        self.assertIn("hybrid", self.store.capabilities)
+        q = self.query("release gate version")
+        hits = self.store.search("c", q, limit=5)
+        dense = [h.id for h in self.store.search("c", Query(q.dense), limit=list_depth(5))]
+        for hit in hits:
+            expected = 1 / (RRF_K + dense.index(hit.id) + 1) if hit.id in dense else 0.0
+            if hit.sparse_rank is not None:
+                expected += 1 / (RRF_K + hit.sparse_rank)
+            self.assertAlmostEqual(hit.score, expected, places=12)
+
+    def test_the_sparse_list_ranks_by_its_score(self):
+        hits = [h for h in self.store.search("c", self.query("release gate version"), limit=5) if h.sparse_rank]
+        self.assertTrue(hits, "words the corpus holds are found by the sparse list")
+        ranked = sorted(hits, key=lambda h: h.sparse_rank)
+        self.assertEqual([h.sparse_score for h in ranked], sorted((h.sparse_score for h in ranked), reverse=True))
+        self.assertTrue(all(h.sparse_score > 0 for h in hits))
+
+    def test_words_that_match_nothing_leave_the_sparse_list_empty(self):
+        hits = self.store.search("c", self.query("zzqx wvuy"), limit=5)
+        self.assertTrue(all(h.sparse_rank is None and h.sparse_score is None for h in hits))
+
+    def test_each_filter_form(self):
+        self.assertEqual(self.store.count("c", Filter((Match("source", "s2"),))), 2)
+        self.assertEqual(self.store.count("c", Filter((Match("n", any_of=(0, 4)),))), 2)
+        self.assertEqual(self.store.count("c", Filter((Match("flag", True),))), 3)
+        both = Filter((Match("source", "s1"), Match("flag", True)))
+        self.assertEqual({h.id for h in self.store.search("c", self.query("x"), limit=5, where=both)}, {"a", "c"})
+
+    def test_a_boolean_never_matches_an_integer(self):
+        self.assertEqual(self.store.count("c", Filter((Match("flag", 1),))), 0)
+        self.assertEqual(self.store.count("c", Filter((Match("n", True),))), 0)
+
+    def test_an_empty_string_is_a_value(self):
+        self.store.upsert("c", [point("f", "empty spec version", source="s1", spec_version="")])
+        self.assertEqual(self.store.count("c", Filter((Match("spec_version", ""),))), 1)
+
+    def test_a_match_sets_value_or_any_of(self):
+        with self.assertRaises(VectorStoreError):
+            Match("x")
+        with self.assertRaises(VectorStoreError):
+            Match("x", value="a", any_of=("b",))
+
+    def test_delete_by_id_and_by_filter(self):
+        self.assertEqual(self.store.delete("c", ids=["a", "nope"]), 1)
+        self.assertEqual(self.store.delete("c", where=Filter((Match("source", "s2"),))), 2)
+        self.assertEqual(self.store.count("c"), 2)
+        with self.assertRaises(VectorStoreError):
+            self.store.delete("c")
+
+    def test_points_lists_ids_and_payloads(self):
+        listed = dict(self.store.points("c", Filter((Match("source", "s2"),))))
+        self.assertEqual(sorted(listed), ["d", "e"])
+        self.assertEqual(listed["d"]["text"], TEXTS["d"])
+
+    def test_a_model_mismatch_is_refused(self):
+        with self.assertRaises(VectorStoreError):
+            self.store.ensure_collection("c", model_id="other", dimension=EMBEDDER.dimension, sparse=True)
+        with self.assertRaises(VectorStoreError):
+            self.store.ensure_collection("c", model_id=EMBEDDER.model_id, dimension=8, sparse=True)
+        with self.assertRaises(VectorStoreError):
+            self.store.upsert("c", [Point("bad", (1.0,), None, {})])
+
+    def test_unicode_payloads_survive(self):
+        hit = self.store.search("c", self.query(TEXTS["d"], sparse=False), limit=1)[0]
+        self.assertEqual(hit.payload["text"], TEXTS["d"])
+
+    def test_an_empty_collection(self):
+        self.store.ensure_collection("empty", model_id="m", dimension=3, sparse=False)
+        self.assertEqual(self.store.search("empty", Query((1.0, 0.0, 0.0)), limit=5), [])
+        self.assertEqual(self.store.count("empty"), 0)
+        info = {c.name: c for c in self.store.collections()}
+        self.assertEqual((info["empty"].points, info["c"].points), (0, len(TEXTS)))
+        self.store.drop_collection("empty")
+        self.assertNotIn("empty", {c.name for c in self.store.collections()})
+
+    def test_a_missing_collection_is_said(self):
+        with self.assertRaises(VectorStoreError):
+            self.store.count("nope")
+
+
+for _name, _factory in BACKENDS:
+    globals()[f"ContractTest_{_name.replace('-', '_')}"] = type(
+        f"ContractTest_{_name}", (Contract, unittest.TestCase), {"factory": staticmethod(_factory)})
+
+
+class ReferenceSparseScoreTest(unittest.TestCase):
+    """The reference store's sparse score, against BM25's IDF computed apart, from the whole
+    collection — what qdrant's IDF modifier computes at query time. Phase 3 checks qdrant's
+    against a sparse search alone."""
+
+    def test_sparse_score_is_idf_times_weight(self):
+        store = InMemoryVectorStore()
+        store.ensure_collection("c", model_id="m", dimension=2, sparse=True)
+        store.upsert("c", [Point("a", (1.0, 0.0), SparseVector((1, 2), (2.0, 1.0)), {}),
+                           Point("b", (0.0, 1.0), SparseVector((1,), (1.0,)), {}),
+                           Point("c", (1.0, 1.0), SparseVector((3,), (1.0,)), {})])
+        hits = store.search("c", Query((1.0, 0.0), SparseVector((1, 2), (1.0, 1.0))), limit=3)
+        idf = lambda n: math.log((3 - n + 0.5) / (n + 0.5) + 1)              # noqa: E731
+        scores = {h.id: h.sparse_score for h in hits}
+        self.assertAlmostEqual(scores["a"], 2.0 * idf(2) + 1.0 * idf(1))
+        self.assertAlmostEqual(scores["b"], 1.0 * idf(2))
+        self.assertIsNone(scores["c"])
+
+
+class EmbedderContractTest(unittest.TestCase):
+    """For each embedder with a tokenizer, every text as embedded — heading path included — holds
+    in its window, less what it reserves."""
+
+    def test_every_chunk_holds_in_the_window(self):
+        text = " ".join(f"word{i}, and more; text." for i in range(600))
+        long_heading = tuple(f"Heading {i} with several words" for i in range(40))
+        for name, make in EMBEDDERS:
+            embedder = make()
+            for heading in ((), ("Intro",), long_heading):
+                with self.subTest(embedder=name, heading=len(heading)):
+                    chunks = chunk_section(embedder, heading, text)
+                    self.assertGreater(len(chunks), 1)
+                    for chunk in chunks:
+                        self.assertLessEqual(embedder.count(chunk.embedded), embedder.window - embedder.reserved)
+
+    def test_count_leaves_special_tokens_out(self):
+        for name, make in EMBEDDERS:
+            embedder = make()
+            with self.subTest(embedder=name):
+                self.assertEqual(embedder.count(""), 0)
+                self.assertGreater(embedder.reserved, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()
