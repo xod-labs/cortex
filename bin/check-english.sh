@@ -34,6 +34,7 @@ is_excluded() {
         LICENSE|NOTICE) return 0 ;;
         *.png|*.jpg|*.jpeg|*.gif|*.ico|*.woff|*.woff2|*.pdf) return 0 ;;
         bin/check-english.sh) return 0 ;;  # this file documents the patterns it forbids
+        memory/bench/corpus/fr/*|memory/bench/gold.jsonl) return 0 ;;  # the bench's French corpus and questions (ADR-016 §3.9)
     esac
     return 1
 }
