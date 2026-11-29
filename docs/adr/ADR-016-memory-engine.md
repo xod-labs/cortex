@@ -263,11 +263,12 @@ It speaks to an embedded store in its volume, or to a qdrant server of the team'
 
 The bench is how every choice of this record is made, and how the next records are checked.
 
-- **A gold set**, `memory/bench/gold.jsonl`, drawn from this repository: at least 80 questions, in French and in English, each naming the sections that answer it (`path` and heading) and a reference answer of a few lines. Written by hand, reviewed like code; a question whose answer moves follows it.
+- **A gold set**, `memory/bench/gold.jsonl`, drawn from this repository and from a French corpus committed for the bench, `memory/bench/corpus/fr/` — this repository holds no French. At least 80 questions, and at least 25 in each of three buckets: French questions on French text, English on English, and French questions whose answer is written in English. Each question names the sections that answer it (`path` and heading) and a reference answer of a few lines. Written by hand, reviewed like code; a question whose answer moves follows it.
 - **Retrieval**, deterministic: recall@5, recall@10 and MRR for a retriever, plus the time to index and to query, and the size on disk. Three baselines frame it: **the stem match**, what an agent of the runtime finds by name today; **a lexical BM25** in the standard library, what any search would do without a model; and **perfect retrieval**, recall 1 by construction, which the answers level uses.
 - **The gate.** The engine earns its weight only by beating BM25: phase 3 is accepted when the chosen setup beats BM25 on recall@10 by at least 5 points. If no setup does, phase 3 stops there, and the contributor who carries the record writes the go or the no-go in §9 before phase 4 starts — ship the lexical retriever behind the same interfaces, or revise this record.
 - **Significance.** With 80 questions, one point of recall is noise: its standard error is near 4.5 points. Every choice compares two setups on the same questions by a paired bootstrap — 10,000 resamples, a 95% interval of the difference — and a difference whose interval holds zero chooses nothing. The 5 points of the gate are the interval's lower bound.
-- **Per language.** Each number is reported three ways: French questions on French text, English on English, and across languages — a French question whose answer is written in English. A model that fails across languages fails the team.
+- **Per language.** Each number is reported for each bucket. A bucket's 25 questions give an interval near ±15 points: the buckets decide one thing only — the default model beats BM25 in each of them, significantly — and every finer choice is made on all the questions.
+- The corpus and the gold set are in French in part: phase 1 excludes them, by path, from the English-only check (`bin/check-english.sh`).
 - **Answers**, optional (`--answers`), run by hand, never in CI: a model answers each question three ways — with no context, with the gold sections, with what the retriever returned — and a judge scores each against the reference answer. The judge is pinned: its model id, its rubric (`memory/bench/rubric.md`), three runs a question, the median kept, all written with the results. These are MeMo's two bounds: the retriever's score is placed between them.
 - **Thresholds**: precision and recall against the cut of §3.7, for each model.
 - **Results** are a table in `docs/memory/bench.md`: the date, the commit, the models, each number measured. A release that changes the default model, the fusion or the overlap records a new line, and the reason.
@@ -300,7 +301,7 @@ The bench is how every choice of this record is made, and how the next records a
 
 ### Phase 1 — The bench
 
-The gold set; the harness, which measures any retriever given as `(query, k) → sources`; the three baselines — the stem match, BM25, perfect retrieval; the `--answers` level; `docs/memory/bench.md` with today's numbers. **Accepted when** the harness reports recall@5, recall@10 and MRR for the three baselines on the gold set, run twice with the same numbers, and the answers level has been run once by hand with its results recorded.
+The gold set and its French corpus, excluded by path from the English-only check; the harness, which measures any retriever given as `(query, k) → sources`; the three baselines — the stem match, BM25, perfect retrieval; the `--answers` level; `docs/memory/bench.md` with today's numbers. **Accepted when** the harness reports recall@5, recall@10 and MRR for the three baselines on the gold set, run twice with the same numbers, and the answers level has been run once by hand with its results recorded.
 
 ### Phase 2 — The interfaces
 
