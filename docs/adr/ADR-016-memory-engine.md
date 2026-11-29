@@ -53,9 +53,10 @@ Three more, arbitrated on 2026-11-29 in the first review:
 10. **Each distribution has a version of its own**, by semver, moved when it changes — not the Cortex release's (§3.10).
 11. **The interfaces stay in `cortex_core`**: the runtime, which depends on the core already, can use them without the component's weight; and the component needs the core anyway, to resolve the cascade.
 
-One more, arbitrated on 2026-11-29 in the second review:
+Two more, arbitrated on 2026-11-29 in the second review:
 
 12. **A documentation repository is a source when it is named** — one that is neither a team's folder nor a service, such as a product's guide: its own commit names its docs roots, a project adds it to its sources by name, and its CI, or any pusher, pushes it to a server like any source (§3.4).
+13. **A server or the local service, never both**: with `CORTEX_MEMORY_URL` set, every command is the server's client (§3.8). Sending each layer to one or the other is #431's, whose keys already let the team win.
 
 ## 3. Detailed contract
 
@@ -250,7 +251,7 @@ Run without a tool: `uvx --from xodlabs-cortex-memory cortex-memory …`, or `pi
 | `CORTEX_MEMORY_DOCS` | the docs roots, for a local index (§3.4) |
 | `CORTEX_MEMORY_SOURCES` | checkouts of repositories added to the project's sources — a documentation repository (§3.4) |
 | `CORTEX_MEMORY_REF` | on a server, the ref each source is held at (§3.4) |
-| `CORTEX_MEMORY_URL` | a server: when set, every command is its client, and nothing local starts |
+| `CORTEX_MEMORY_URL` | a server: when set, every command is its client, and nothing local starts — local sources and a developer's own files are then not searched; routing each layer to the server or the local service is #431's |
 | `CORTEX_MEMORY_TOKEN`, `CORTEX_MEMORY_INDEX_TOKEN` | a server's read token and its index token (below) |
 | `CORTEX_MEMORY_EMBEDDER` | `local`, the default, or `openai-compatible` |
 | `CORTEX_MEMORY_EMBEDDER_URL`, `CORTEX_MEMORY_EMBEDDER_MODEL`, `CORTEX_MEMORY_EMBEDDER_WINDOW`, `CORTEX_MEMORY_EMBEDDER_KEY_ENV` | the external embedder, its window in tokens (512 by default), and the name of the variable holding its key |
