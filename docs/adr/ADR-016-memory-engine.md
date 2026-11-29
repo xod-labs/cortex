@@ -47,6 +47,12 @@ The arbitrations of 2026-11-29, recorded in #38, by the contributor who carries 
 7. **An evaluation bench comes first**, before any backend: a gold set drawn from this repository, recall@k, and both bounds.
 8. **Sharing never goes through git**, and the entry — how an IDE reaches the engine, and the keys of the cascade that choose local or server — is #431's. Until then the engine is configured by its own flags and environment.
 
+Three more, arbitrated on 2026-11-29 in the first review:
+
+9. **The server ships in 1.11.0**, before the collective decision (#430): it holds committed text only (§3.4), so nothing private can reach it before #39 and #430 say who sees what.
+10. **Each distribution has a version of its own**, by semver, moved when it changes — not the Cortex release's (§3.10).
+11. **The interfaces stay in `cortex_core`**: the runtime, which depends on the core already, can use them without the component's weight; and the component needs the core anyway, to resolve the cascade.
+
 ## 3. Detailed contract
 
 ### 3.1 The two interfaces — `cortex_core.vectors`
@@ -248,7 +254,7 @@ Each has a flag of the same name, but for the tokens and keys: a flag would show
 **The image**, `ghcr.io/xod-labs/cortex-memory`, runs `serve` with its data on a `/data` volume and the default model inside:
 
 ```bash
-docker run -v cortex-memory:/data --env-file memory.env -p 127.0.0.1:6390:6390 ghcr.io/xod-labs/cortex-memory:1.11.0
+docker run -v cortex-memory:/data --env-file memory.env -p 127.0.0.1:6390:6390 ghcr.io/xod-labs/cortex-memory:0.1.0
 ```
 
 It speaks to an embedded store in its volume, or to a qdrant server of the team's (`CORTEX_MEMORY_QDRANT_URL`).
@@ -269,9 +275,10 @@ The bench is how every choice of this record is made, and how the next records a
 
 ### 3.10 Distribution and versions
 
-- **Two distributions on PyPI**, both at the version of the Cortex release that builds them: `xodlabs-cortex-core` — its first real version; ADR-007's entry of 2026-11-20 ("from `0.1.0`") is amended with it — and `xodlabs-cortex-memory`, whose name a placeholder reserves first, the way #86 did. Both `pyproject.toml` carry the release's version, set by the release's last pull request with the changelog, and the release gate checks they match its heading.
-- **A pre-release** maps to PEP 440: `X.Y.Z-rc.N` is `X.Y.ZrcN`, `-beta.N` `bN`, `-alpha.N` `aN`. It goes to TestPyPI, and to the registry under its own tag only.
-- **Publication follows the release, and its guard.** A new workflow runs once the release guard (ADR-009 §3.5) has passed on a release the maintainer published (ADR-009 §3.4) — never on a release the guard reports — from its tag: it builds both wheels and the image (`linux/amd64`, `linux/arm64`), attests them like the other assets, and publishes them — PyPI by trusted publishing from the `pypi` environment, the image to the GitHub Container Registry with the release's tag and `X.Y`. Nothing is published for a release never published.
+- **Two distributions on PyPI**: `xodlabs-cortex-core`, at `0.1.0` — the version its `pyproject.toml` carries, the first above the placeholder of #86, as ADR-007's entry of 2026-11-20 has its dependents require — and `xodlabs-cortex-memory`, at `0.1.0`, whose name a placeholder reserves first, the way #86 did.
+- **Each has its own version, by semver**, set in its `pyproject.toml` by the pull request that changes it. Below `1.0.0` a minor marks a break, as semver allows, and a dependent pins the minor: the component requires `xodlabs-cortex-core>=0.1,<0.2`. A Cortex release publishes the version each `pyproject.toml` carries; the release gate refuses a release in which a distribution's files changed since the previous release while its version is one PyPI already holds, naming the file to move. The release note lists the versions it ships.
+- **A pre-release** of Cortex publishes to TestPyPI only, each distribution at its version with the pre-release mapped to PEP 440 — `-rc.N` is `rcN`, `-beta.N` `bN`, `-alpha.N` `aN`: `0.1.0rc1` for `1.11.0-rc.1` — and the image under that tag only.
+- **Publication follows the release, and its guard.** A new workflow runs once the release guard (ADR-009 §3.5) has passed on a release the maintainer published (ADR-009 §3.4) — never on a release the guard reports — from its tag: it builds both wheels and the image (`linux/amd64`, `linux/arm64`), attests them like the other assets, and publishes them — PyPI by trusted publishing from the `pypi` environment, the image to the GitHub Container Registry with the component's version and its `X.Y`. Nothing is published for a release never published.
 - **What the repository cannot set**, and phase 4 lists in `docs/memory/` before the first publication, each a maintainer's step:
   - the placeholder reserving `xodlabs-cortex-memory`, published by `pypi.yml` as #86's was;
   - a trusted publisher on PyPI for each distribution — and on TestPyPI — naming this repository, the new workflow and its environment;
@@ -303,7 +310,7 @@ The qdrant backend in its three modes; fastembed, dense and sparse; the OpenAI-c
 
 ### Phase 4 — The component
 
-`cortex-memory` and its commands; the service, its lifecycle, its MCP tools, its indexing API and its tokens; the image; the publication workflow of both distributions and of the image; the version in both `pyproject.toml` and the gate's check; the docs — `memory/README.md`, `docs/memory/`. **Accepted when** `uvx --from xodlabs-cortex-memory cortex-memory`, installed from a test index, indexes and searches this repository; a second command, and an IDE declaring `cortex-memory mcp`, both go through the one service the first started; a local request without the token, with a foreign `Host` or with an `Origin` is refused; eight commands started at once leave one service, which all eight joined; a stale `service.json` is replaced; the image refuses a request without a token and an index call with the read token, and serves each with the right one; a 2.B workspace whose team folder and a service are repositories of their own indexes each as its own source, and the root's files as a local one; a push from a dirty checkout, from another ref, of a local source or carrying the `developer` layer is refused; and a release candidate's publication, once its guard passed, reaches TestPyPI and the registry under its candidate tag, and a second run skips what is there.
+`cortex-memory` and its commands; the service, its lifecycle, its MCP tools, its indexing API and its tokens; the image; the publication workflow of both distributions and of the image; each distribution's version and the gate's check; the docs — `memory/README.md`, `docs/memory/`. **Accepted when** `uvx --from xodlabs-cortex-memory cortex-memory`, installed from a test index, indexes and searches this repository; a second command, and an IDE declaring `cortex-memory mcp`, both go through the one service the first started; a local request without the token, with a foreign `Host` or with an `Origin` is refused; eight commands started at once leave one service, which all eight joined; a stale `service.json` is replaced; the image refuses a request without a token and an index call with the read token, and serves each with the right one; a 2.B workspace whose team folder and a service are repositories of their own indexes each as its own source, and the root's files as a local one; a push from a dirty checkout, from another ref, of a local source or carrying the `developer` layer is refused; and a release candidate's publication, once its guard passed, reaches TestPyPI and the registry under its candidate tag, and a second run skips what is there.
 
 ## 5. Consequences
 
