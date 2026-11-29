@@ -162,7 +162,7 @@ The `Embedder` is a provider abstraction. The multi-provider record (#40) will a
 
 - **A source** is where a file comes from, and what identifies it:
   - a file of a synced spec — a release in Cortex's store, `~/.cortex/versions/<version>`, whose archive its checksum fixed (ADR-008 §3.3) — is in the source `cortex-spec@<version>`, the same on every machine. A spec read from a checkout (`reads = ""`), Cortex's own repository among them, is not one: its files are its repository's, like any other;
-  - any other file is in the nearest git repository holding it, identified by its `origin` remote, normalised — scheme, credentials and `.git` dropped: `github.com/xod-labs/cortex`. A project root, a team's folder, a service: each can be a repository of its own, and each is then a source of its own. A workspace root in no repository whose team folder and services are repositories — flavour 2.B of ADR-006 — is the common case;
+  - any other file is in the nearest git repository holding it, identified by its `origin` remote — as `git remote get-url origin` gives it, `insteadOf` rewrites applied — normalised to `host/path`: `github.com/xod-labs/cortex`. The normalisation drops the scheme (`https://`, `http://`, `ssh://`, `git://`), the credentials (`user@`, `user:token@`), the port, a trailing `/` and a final `.git`; it reads the scp-like form, `git@github.com:xod-labs/cortex.git`, as `ssh://` with the path after the colon; it lowercases the host, never the path. So `git@github.com:xod-labs/cortex.git`, `https://user:token@GitHub.com/xod-labs/cortex/` and `ssh://git@github.com:22/xod-labs/cortex` are one source. A remote that names a local path or `file://` is no remote: the source is local. A project root, a team's folder, a service: each can be a repository of its own, and each is then a source of its own. A workspace root in no repository whose team folder and services are repositories — flavour 2.B of ADR-006 — is the common case;
   - a file in no repository, or in one without a remote, is in a local source, identified by its absolute path: indexed on this machine, never pushed.
 
   None needs a registry entry: ADR-011's names are per machine.
@@ -308,7 +308,7 @@ The gold set and its French corpus, excluded by path from the English-only check
 
 ### Phase 2 — The interfaces
 
-`cortex_core.vectors`: the protocols, the dataclasses, the filter, `InMemoryVectorStore`; the test embedder; the contract suite; the section splitter, the chunker and the indexer of §3.4, over the reference store. **Accepted when** the reference store passes the contract suite, the core still imports the standard library only, an index of this repository rebuilt twice gives the same ids, and an unchanged file is not embedded again.
+`cortex_core.vectors`: the protocols, the dataclasses, the filter, `InMemoryVectorStore`; the test embedder; the contract suite; the section splitter, the chunker and the indexer of §3.4, over the reference store. **Accepted when** the reference store passes the contract suite, the core still imports the standard library only, an index of this repository rebuilt twice gives the same ids, an unchanged file is not embedded again, and a matrix of remotes — scp-like, `ssh://` with and without a port, `https://` with credentials, a host in capitals, a trailing `/`, with and without `.git`, a local path — gives one source for each repository and none for the local path.
 
 ### Phase 3 — qdrant and the embedders
 
