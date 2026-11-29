@@ -18,6 +18,8 @@
 
 **10 — M.** Budget: 3 review passes, 2 counter-review rounds each, 60 commits. It is the only record of 1.11.0: the release's size is the record's. The first review brought in both workspace flavours — a root in git, or a root in none whose team folder and services are repositories of their own (ADR-006): the matrix would now score L, and the total 11, still M. The size does not move once the first review started ([§10.1](../process/adr-implementation.md#101-the-size)); the difference is recorded at closing (§10.5).
 
+Budget: the text took 58 of the 60 commits through three reviews. On 2026-11-29, after the third, the contributor who carries the record raised the release's commit budget to 100 — L's — for its phases (§10.3); the review budget stays M's.
+
 Split: done before this text. #38 whole — the engine, `cortex mcp`, the `memory.*` keys, the registration in each tool, `cortex search` — scored **15 — L**. The contributor who carries it split it on 2026-11-29 into two records, as #98 was: this one, the engine, and the entry, #431 (1.12.0). The cut follows the code: the binary refuses a key it does not know, so whatever reaches the configuration cascade changes the binary, ADR-013 and the tools' files; the engine changes none of them.
 
 ---
