@@ -1,7 +1,7 @@
 # ADR-016 — The memory engine: a `VectorStore`, an `Embedder`, and the component that runs them
 
-- **Status:** Proposed
-- **Date:** 2026-11-29 (proposed, with the arbitrations of 2026-11-29 recorded in #38, §2)
+- **Status:** Accepted
+- **Date:** 2026-11-29 (proposed and accepted after three reviews, with the arbitrations of 2026-11-29 recorded in #38, §2)
 - **Authors:** Cortex maintainers (initiated by the maintainer, drafted by @Oolon)
 - **Affects:** `core/cortex_core/` (the two interfaces), a new `memory/` directory (the `xodlabs-cortex-memory` distribution, the `cortex-memory` command, its image), `.github/workflows/memory-publish.yml` (new), `.github/workflows/release.yml`, `.github/workflows/pypi.yml`, `.github/actions/release-gate/`, `docs/`
 - **Relates to:** [ADR-003](ADR-003-persistence-state-layer.md) §2 (the firewall: what lives in git, what lives in a store) · [ADR-007](ADR-007-cortex-core.md) §3.3 (the core, standard library only) and §9 (its distribution's name) · [ADR-008](ADR-008-cortex-binary.md) (the binary, which this record does not change) · [ADR-009](ADR-009-release-cycle.md) §3.2 (the release gate), §3.4 (the draft a maintainer publishes) and §3.5 (the guard) · [#38](https://github.com/xod-labs/cortex/issues/38) · [#431](https://github.com/xod-labs/cortex/issues/431) (the entry, next record)
