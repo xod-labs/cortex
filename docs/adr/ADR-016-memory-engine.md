@@ -71,6 +71,7 @@ class Hit:
     id: str
     score: float                 # higher is closer; fused when the query is hybrid
     dense_score: float           # the cosine similarity to the query, on every hit
+    sparse_rank: int | None      # the hit's rank in the sparse list, from 1; None when it is not in it, or the query is dense
     payload: Mapping[str, Any]   # the chunk's text is its "text" field (§3.4)
 
 class Embedder(Protocol):
@@ -171,7 +172,8 @@ The backend wraps `qdrant-client`, in three modes:
 
 `search(query, limit, where)` embeds the query, searches, and returns hits with their payload and text. Two rules hold for every caller:
 
-- **A threshold reads `dense_score`**, the cosine similarity, never the fused score, whose scale is ranks. The threshold itself — and every token budget — is #39's (`memory.recall.min_score`, `memory.recall.max_tokens`): the engine returns what it found, ordered, with the numbers needed to cut it.
+- **A cut reads two numbers, never the fused score**, whose scale is ranks: a hit is kept when its `dense_score` reaches a threshold *t*, **or** its `sparse_rank` is within *r*. The second keeps what only the words find — a command's name, an error code — which a cosine may score low. The values are #39's to set, with every token budget (`memory.recall.min_score`, `memory.recall.max_tokens`): the engine returns what it found, ordered, with the numbers needed to cut it.
+- **The bench gives the defaults**: for each model, precision and recall on the gold set against *t* and *r*, so that #39 picks its defaults from a curve, not a guess.
 - **Results name their source** — `path`, `heading`, `layer`, `spec_version` — so an agent can open the file and quote it, and a reader can check it.
 
 ### 3.8 The component — `cortex-memory`
@@ -208,7 +210,7 @@ Each has a flag of the same name, but for the tokens and keys: a flag would show
 **The service** is the only process that opens the store. It speaks two things over HTTP:
 
 - **MCP**, streamable HTTP at `/mcp`, the tools an agent sees. Nothing an agent sees writes:
-  - `search(query, sources, limit = 8, layer = [], service = null)` — `sources` the identities to search in (§3.4); `limit` at most 50; `layer` a list of §3.4's layers; `service` an alias, or `""` for chunks of no service. It returns the hits, each with `text`, `source`, `path`, `heading`, `layer`, `service`, `spec_version`, `score` and `dense_score`.
+  - `search(query, sources, limit = 8, layer = [], service = null)` — `sources` the identities to search in (§3.4); `limit` at most 50; `layer` a list of §3.4's layers; `service` an alias, or `""` for chunks of no service. It returns the hits, each with `text`, `source`, `path`, `heading`, `layer`, `service`, `spec_version`, `score`, `dense_score` and `sparse_rank`.
   - `status(sources = [])` — the version, the API version, the model, and per source its points per layer and its last indexing.
 - **An indexing API**, JSON at `/v1/`: list a source's files with their hashes, upsert sections as text, delete a file. `cortex-memory index` pushes only what changed. Agents never see it.
 
@@ -238,6 +240,7 @@ The bench is how every choice of this record is made, and how the next records a
 - **Significance.** With 80 questions, one point of recall is noise: its standard error is near 4.5 points. Every choice compares two setups on the same questions by a paired bootstrap — 10,000 resamples, a 95% interval of the difference — and a difference whose interval holds zero chooses nothing. The 5 points of the gate are the interval's lower bound.
 - **Per language.** Each number is reported three ways: French questions on French text, English on English, and across languages — a French question whose answer is written in English. A model that fails across languages fails the team.
 - **Answers**, optional (`--answers`), run by hand, never in CI: a model answers each question three ways — with no context, with the gold sections, with what the retriever returned — and a judge scores each against the reference answer. The judge is pinned: its model id, its rubric (`memory/bench/rubric.md`), three runs a question, the median kept, all written with the results. These are MeMo's two bounds: the retriever's score is placed between them.
+- **Thresholds**: precision and recall against the cut of §3.7, for each model.
 - **Results** are a table in `docs/memory/bench.md`: the date, the commit, the models, each number measured. A release that changes the default model, the fusion or the overlap records a new line, and the reason.
 - CI runs the bench on the test embedder, to keep the harness working. The real models run by dispatch (`memory-bench`), on Linux.
 
