@@ -45,9 +45,18 @@ def budget(embedder, line: str) -> Tuple[int, int]:
 
 
 def chunk_section(embedder, heading: Sequence[str], text: str) -> List[Chunk]:
-    """The chunks of one section, in order; a section with no text is one chunk, its heading."""
+    """The chunks of one section, in order; a section with no text is one chunk, its heading.
+
+    A tokenizer may count a joined text one token apart from its parts — a word's boundary
+    marker at the join —: a chunk past the window has its section cut again, a token tighter.
+    """
     line = heading_line(embedder, heading)
     room, overlap = budget(embedder, line)
-    pieces = embedder.split(text, budget=room, overlap=overlap) if text.strip() else [""]
-    return [Chunk(i, piece, f"{line}\n\n{piece}" if line and piece else (line or piece))
-            for i, piece in enumerate(pieces)]
+    limit = embedder.window - embedder.reserved
+    while True:
+        pieces = embedder.split(text, budget=room, overlap=overlap) if text.strip() else [""]
+        chunks = [Chunk(i, piece, f"{line}\n\n{piece}" if line and piece else (line or piece))
+                  for i, piece in enumerate(pieces)]
+        if room <= 1 or all(embedder.count(c.embedded) <= limit for c in chunks):
+            return chunks
+        room -= 1
