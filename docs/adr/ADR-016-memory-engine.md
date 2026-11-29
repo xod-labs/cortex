@@ -13,10 +13,10 @@
 | Phases | M (2) | four phases: the bench, the interfaces, qdrant and the embedders, the component |
 | Public surface | L (3) | the `cortex-memory` command and its six subcommands, its environment variables, the service's MCP tools and indexing API, the image, two distributions on PyPI |
 | User files Cortex writes | S (1) | none: the engine writes only its own data folder |
-| Environment matrix | M (2) | the three systems, embedded or server, the image |
+| Environment matrix | L (3) | the three systems, embedded or server, the image, and both workspace flavours — a root in git, or a root in none whose team folder and services are repositories of their own (ADR-006) |
 | Existing ADRs touched | M (2) | ADR-003; ADR-007, whose distribution gets a real version; ADR-009, whose published release now triggers a publication to PyPI and to a registry |
 
-**10 — M.** Budget: 3 review passes, 2 counter-review rounds each, 60 commits. It is the only record of 1.11.0: the release's size is the record's.
+**11 — M.** Budget: 3 review passes, 2 counter-review rounds each, 60 commits. It is the only record of 1.11.0: the release's size is the record's.
 
 Split: done before this text. #38 whole — the engine, `cortex mcp`, the `memory.*` keys, the registration in each tool, `cortex search` — scored **15 — L**. The contributor who carries it split it on 2026-11-29 into two records, as #98 was: this one, the engine, and the entry, #431 (1.12.0). The cut follows the code: the binary refuses a key it does not know, so whatever reaches the configuration cascade changes the binary, ADR-013 and the tools' files; the engine changes none of them.
 
@@ -123,14 +123,21 @@ The data folder is `CORTEX_MEMORY_HOME`, by default `memory/` in Cortex's store 
 
 ### 3.4 What 1.11.0 indexes, and how
 
-1.11.0 indexes **documents**: the files a project's resolution reads — the spec's layers, the team's, each service's, the developer's — read through `cortex_core` (ADR-007), and the markdown files under the project's `docs/`. Memories come with #39.
+1.11.0 indexes **documents**: the files a project's resolution reads — the spec's layers, the team's, each service's, the developer's — read through `cortex_core` (ADR-007), and the markdown files of its docs roots. Memories come with #39.
+
+- **A source** is where a file comes from, and what identifies it:
+  - a file of the spec is in the source `cortex-spec@<version>`, the same on every machine;
+  - any other file is in the nearest git repository holding it, identified by its `origin` remote, normalised — scheme, credentials and `.git` dropped: `github.com/xod-labs/cortex`. A project root, a team's folder, a service: each can be a repository of its own, and each is then a source of its own. A workspace root in no repository whose team folder and services are repositories — flavour 2.B of ADR-006 — is the common case;
+  - a file in no repository, or in one without a remote, is in a local source, identified by its absolute path: indexed on this machine, never pushed.
+
+  None needs a registry entry: ADR-011's names are per machine.
+- **The docs roots** are the `docs/` folder of each source that has one, unless `CORTEX_MEMORY_DOCS` (or `--docs`, several joined by the system's path separator) names others. #431 turns it into a key.
 
 - **A chunk is a markdown section**: split at headings; a section longer than 1,500 characters split again, with a 200-character overlap; a short one kept whole. The budget is fixed, not the embedder's: the client that chunks does not always know the model that embeds (§3.8). Each chunk carries its heading path in front of its text, so a section reads alone. The bench checks the budget against each candidate model's window (§3.6).
-- **A project's identity** is `CORTEX_MEMORY_PROJECT` (or `--project`) when set; otherwise, locally, the project root's `origin` remote, normalised (scheme, credentials and `.git` dropped: `github.com/xod-labs/cortex`), and the root's absolute path when it has none. It is the same on every clone of a repository, and needs no registry entry (ADR-011's names are per machine). Against a server it must be set explicitly, or be a remote: a path is refused there.
-- **The payload** of each chunk: `kind` (`document`), `project`, `ref` (the branch indexed, `""` locally), `layer` (`spec`, `team`, `service`, `developer`, `docs`), `service` (its alias, or `""`), `path` (relative to the project, or to the spec), `heading`, `text`, `spec_version`, `hash` (SHA-256 of the text), `indexed_at`. `kind`, `project`, `ref`, `layer` and `service` are indexed fields where the store has `payload_index`; `project` is the tenant field on a server.
-- **A point's id** is a UUID v5 of `project`, `ref`, `path`, heading path and ordinal: the same section keeps its id across runs and clones.
+- **The payload** of each chunk: `kind` (`document`), `source`, `ref` (the branch indexed, `""` locally), `layer` (`spec`, `team`, `service`, `developer`, `docs`), `service` (its alias, or `""`), `path` (relative to its source), `heading`, `text`, `spec_version`, `hash` (SHA-256 of the text), `indexed_at`. `kind`, `source`, `ref`, `layer` and `service` are indexed fields where the store has `payload_index`; `source` is the tenant field on a server.
+- **A point's id** is a UUID v5 of `source`, `ref`, `path`, heading path and ordinal: the same section keeps its id across runs and clones.
 - **Indexing is incremental.** A chunk whose `hash` did not change is not embedded again; the points of a section or a file that is gone — from the working tree locally, from the ref's tree on a server — are deleted. A full rebuild is `cortex-memory index --rebuild`.
-- **A server holds committed text only.** Pushed to a server, the `developer` layer is never sent: a developer's own `project-overview.md` and `project-context.md` stay on their machine, as memories stay private until #39 and #430 say otherwise. The server holds one ref per project — `CORTEX_MEMORY_REF`, by default the remote's default branch — and `index` pushes only from a clean checkout of that ref, saying why it refuses otherwise. Two developers who push the same commit push the same ids and hashes: they converge, and neither deletes what the other holds.
+- **A server holds committed text only.** Pushed to a server, the `developer` layer is never sent: a developer's own `project-overview.md` and `project-context.md` stay on their machine, as memories stay private until #39 and #430 say otherwise. The server holds one ref per source — `CORTEX_MEMORY_REF`, by default its remote's default branch — and `index` pushes a source only from a clean checkout of that ref, and skips the others with a line saying why. A local source is never pushed. Two developers who push the same commit push the same ids and hashes: they converge, and neither deletes what the other holds.
 - **A collection** is named `cortex_documents__<model slug>`, records its `model_id` and dimension, and holds one model's vectors. Changing the model creates a new collection and rebuilds it from the files; the old one is listed by `cortex-memory status` and dropped by `cortex-memory index --drop-stale`.
 
 ### 3.5 qdrant
@@ -145,7 +152,7 @@ The backend wraps `qdrant-client`, in three modes:
 
 - **Embedded mode holds a lock on its folder**: one process at a time. Only the service opens it (§3.8); every other command is its client. #431 builds on that to let several IDEs share one service.
 - **Hybrid** is two named vectors per point, `dense` (cosine) and `sparse` (with qdrant's IDF modifier), queried with a prefetch of each and reciprocal-rank fusion. Embedded mode fuses too, filters included — checked with `qdrant-client` 1.20.0 on 2026-11-29 — so the three modes run one code path; the backend requires that version or later.
-- **Payload indexes** on the fields of §3.4, `project` as a tenant index on a server. Embedded mode ignores them; that is a no-op, not an error.
+- **Payload indexes** on the fields of §3.4, `source` as a tenant index on a server. Embedded mode ignores them; that is a no-op, not an error.
 - **Scale.** Embedded mode searches by brute force, and qdrant warns past 20,000 points. A project's spec and docs are a few thousand chunks; a team's memories may grow past it — the server is the answer, and `cortex-memory status` says when a collection nears the mark.
 - Snapshots, quantization and the rest stay with qdrant: reachable on the server with its own tools, never part of the contract.
 
@@ -170,9 +177,9 @@ A directory of the repository, `memory/`, built as the distribution `xodlabs-cor
 
 | Command | Does |
 |---|---|
-| `cortex-memory index [--rebuild] [--drop-stale]` | indexes the project at the working directory (§3.4), incrementally |
+| `cortex-memory index [--rebuild] [--drop-stale] [--docs …]` | indexes the sources of the project at the working directory (§3.4), incrementally |
 | `cortex-memory search <query> [--limit N] [--layer …] [--service …] [--json]` | searches it; `--json` for scripts and, later, the cockpit |
-| `cortex-memory status [--json]` | collections, models, points per project and layer, size on disk, the service |
+| `cortex-memory status [--json]` | collections, models, points per source and layer, size on disk, the service |
 | `cortex-memory serve [--host] [--port]` | runs the service in the foreground — the image's command |
 | `cortex-memory mcp` | the agent's tools over stdio, for one IDE that declares it by hand |
 | `cortex-memory bench [--embedder …] [--answers]` | the bench (§3.9) |
@@ -184,7 +191,8 @@ Run without a tool: `uvx --from xodlabs-cortex-memory cortex-memory …`, or `pi
 | Setting | Means |
 |---|---|
 | `CORTEX_MEMORY_HOME` | the data folder (§3.3) |
-| `CORTEX_MEMORY_PROJECT`, `CORTEX_MEMORY_REF` | the project's identity and, on a server, its ref (§3.4) |
+| `CORTEX_MEMORY_DOCS` | the docs roots (§3.4) |
+| `CORTEX_MEMORY_REF` | on a server, the ref each source is held at (§3.4) |
 | `CORTEX_MEMORY_URL` | a server: when set, every command is its client, and nothing local starts |
 | `CORTEX_MEMORY_TOKEN`, `CORTEX_MEMORY_INDEX_TOKEN` | a server's read token and its index token (below) |
 | `CORTEX_MEMORY_EMBEDDER` | `local`, the default, or `openai-compatible` |
@@ -197,17 +205,17 @@ Each has a flag of the same name, but for the tokens and keys: a flag would show
 **The service** is the only process that opens the store. It speaks two things over HTTP:
 
 - **MCP**, streamable HTTP at `/mcp`, the tools an agent sees. Nothing an agent sees writes:
-  - `search(query, project, limit = 8, layer = [], service = null)` — `limit` at most 50; `layer` a list of §3.4's layers; `service` an alias, or `""` for chunks of no service. It returns the hits, each with `text`, `path`, `heading`, `layer`, `service`, `spec_version`, `score` and `dense_score`.
-  - `status(project = null)` — the version, the API version, the model, and per project its points per layer and its last indexing.
-- **An indexing API**, JSON at `/v1/`: list a project's sources with their hashes, upsert chunks as text, delete a source. `cortex-memory index` pushes only what changed. Agents never see it.
+  - `search(query, sources, limit = 8, layer = [], service = null)` — `sources` the identities to search in (§3.4); `limit` at most 50; `layer` a list of §3.4's layers; `service` an alias, or `""` for chunks of no service. It returns the hits, each with `text`, `source`, `path`, `heading`, `layer`, `service`, `spec_version`, `score` and `dense_score`.
+  - `status(sources = [])` — the version, the API version, the model, and per source its points per layer and its last indexing.
+- **An indexing API**, JSON at `/v1/`: list a source's files with their hashes, upsert chunks as text, delete a file. `cortex-memory index` pushes only what changed. Agents never see it.
 
 **Its life, locally.** Every command but `serve` — `index`, `search`, `status`, `mcp` — joins the local service through `service.json`, and starts it, detached, when none answers. `cortex-memory mcp` is a relay: stdio on one side, the service on the other, so an IDE holding it open never holds the store. A `service.json` whose process is gone, or whose service does not answer `status` with the token and the instance id it records, is stale: it is removed, and a service started. The service stops after 30 minutes without a request; the next command starts it again. #431's `cortex mcp` reuses this lifecycle as it is.
 
-**The project, per call.** One local service serves every project of the machine. `cortex-memory mcp` resolves the project from the directory the IDE starts it in (§3.4) and sends it with every call; a caller of `/mcp` names it. A local service re-reads, before a search, what changed in that project's tree since the last one — files modified, added, removed — at most once every 30 seconds. A server cannot see a developer's files: what it holds is what was pushed.
+**The sources, per call.** One local service serves every project of the machine. `cortex-memory mcp` resolves the sources of the project from the directory the IDE starts it in (§3.4) and sends them with every call; a caller of `/mcp` names them. A local service re-reads, before a search, what changed in each local checkout of those sources since the last one — files modified, added, removed — at most once every 30 seconds. A server cannot see a developer's files: what it holds is what was pushed.
 
 **Access, locally.** It binds `127.0.0.1` on a free port. Every request — `/mcp` and `/v1/` — carries the bearer token of `service.json`, and one without it is refused. `service.json` is written mode 0600; on Windows, in the user's profile, whose access list admits that user alone. A request whose `Host` is not the loopback address and port, or which carries an `Origin` header, is refused: a web page cannot reach the service through the browser.
 
-**Access, as a server** — the image. It refuses to listen beyond the loopback without two tokens: `CORTEX_MEMORY_TOKEN`, which opens `/mcp`, and `CORTEX_MEMORY_INDEX_TOKEN`, which opens `/v1/` too. A developer's IDE holds the first; whoever indexes the ref — CI on the default branch, or a person — the second. One server serves one team, and every holder of the read token reads every project on it; who sees which memory — private, team — is #39's and #430's. TLS is a reverse proxy's: plain HTTP stays on a private network.
+**Access, as a server** — the image. It refuses to listen beyond the loopback without two tokens: `CORTEX_MEMORY_TOKEN`, which opens `/mcp`, and `CORTEX_MEMORY_INDEX_TOKEN`, which opens `/v1/` too. A developer's IDE holds the first; whoever indexes the ref — CI on the default branch, or a person — the second. One server serves one team, and every holder of the read token reads every source on it; who sees which memory — private, team — is #39's and #430's. TLS is a reverse proxy's: plain HTTP stays on a private network.
 
 **The image**, `ghcr.io/xod-labs/cortex-memory`, runs `serve` with its data on a `/data` volume and the default model inside:
 
@@ -258,7 +266,7 @@ The qdrant backend in its three modes; fastembed, dense and sparse; the OpenAI-c
 
 ### Phase 4 — The component
 
-`cortex-memory` and its commands; the service, its lifecycle, its MCP tools, its indexing API and its tokens; the image; the publication workflow of both distributions and of the image; the version in both `pyproject.toml` and the gate's check; the docs — `memory/README.md`, `docs/memory/`. **Accepted when** `uvx --from xodlabs-cortex-memory cortex-memory`, installed from a test index, indexes and searches this repository; a second command, and an IDE declaring `cortex-memory mcp`, both go through the one service the first started; a local request without the token, with a foreign `Host` or with an `Origin` is refused; a stale `service.json` is replaced; the image refuses a request without a token and an index call with the read token, and serves each with the right one; a push from a dirty checkout, from another ref, or carrying the `developer` layer is refused; and a release candidate's publication reaches TestPyPI and the registry under its candidate tag, and a second run skips what is there.
+`cortex-memory` and its commands; the service, its lifecycle, its MCP tools, its indexing API and its tokens; the image; the publication workflow of both distributions and of the image; the version in both `pyproject.toml` and the gate's check; the docs — `memory/README.md`, `docs/memory/`. **Accepted when** `uvx --from xodlabs-cortex-memory cortex-memory`, installed from a test index, indexes and searches this repository; a second command, and an IDE declaring `cortex-memory mcp`, both go through the one service the first started; a local request without the token, with a foreign `Host` or with an `Origin` is refused; a stale `service.json` is replaced; the image refuses a request without a token and an index call with the read token, and serves each with the right one; a 2.B workspace whose team folder and a service are repositories of their own indexes each as its own source, and the root's files as a local one; a push from a dirty checkout, from another ref, of a local source or carrying the `developer` layer is refused; and a release candidate's publication reaches TestPyPI and the registry under its candidate tag, and a second run skips what is there.
 
 ## 5. Consequences
 
