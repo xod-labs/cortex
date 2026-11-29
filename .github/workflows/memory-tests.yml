@@ -79,13 +79,51 @@ jobs:
           python3 -m cortex_memory.bench check
           python3 -m cortex_memory.bench run
 
+  # The qdrant backend against the contract suite (ADR-016 §3.5, phase 3): in memory and embedded on
+  # the three systems — a folder's lock and paths differ on each —, and against a server, a service
+  # container, on Linux. No model is downloaded: the suite's embedders are hashed, deterministic.
+  qdrant:
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
+    name: qdrant (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { label: "Ubuntu, embedded and server", os: ubuntu-latest, server: true }
+          - { label: "macOS, embedded", os: macos-latest, server: false }
+          - { label: "Windows, embedded", os: windows-latest, server: false }
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install qdrant-client
+        run: python -m pip install --disable-pip-version-check "qdrant-client==1.20.0"
+      - name: Start a qdrant server
+        if: matrix.server
+        shell: bash
+        run: |
+          docker run -d --name qdrant -p 6333:6333 qdrant/qdrant:v1.20.2
+          for _ in $(seq 1 30); do curl -fs http://localhost:6333/ > /dev/null && exit 0; sleep 1; done
+          docker logs qdrant; exit 1
+      - name: Run the contract suite
+        working-directory: memory
+        shell: bash
+        env:
+          CORTEX_MEMORY_TEST_QDRANT_URL: ${{ matrix.server && 'http://localhost:6333' || '' }}
+        run: python -m unittest tests.contract.test_vector_store -v
+
   # The one check the ruleset requires of this workflow, by a name no matrix changes: it passes
   # when each job it needs passed or was skipped, and fails on any other result — `abandoned` too,
   # which GitHub gives a job no runner took (ADR-009 §3.10, #236).
   summary:
     name: memory tests
     if: always()
-    needs: [changes, test]
+    needs: [changes, test, qdrant]
     runs-on: ubuntu-latest
     steps:
       - name: Every job passed, or was skipped

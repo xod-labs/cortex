@@ -1,11 +1,15 @@
 """The contract every VectorStore and Embedder keeps (ADR-016 §3.2).
 
 Parametrized over every backend: a new one is accepted when it passes this suite, nothing else.
-Phase 2 has the reference store alone; phase 3 adds qdrant's three modes to ``BACKENDS``.
+The reference store, and qdrant in its three modes — in memory and embedded when `qdrant-client`
+is installed, a server when `CORTEX_MEMORY_TEST_QDRANT_URL` names one.
 """
 
 import math
+import os
+import shutil
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -18,8 +22,35 @@ from cortex_core.vectors import (RRF_K, Filter, InMemoryVectorStore, Match, Poin
 from cortex_memory.chunking import chunk_section                                         # noqa: E402
 from cortex_memory.testing import HashEmbedder, HashSparseEncoder                         # noqa: E402
 
+try:
+    import qdrant_client  # noqa: F401
+    from cortex_memory.qdrant_store import QdrantVectorStore
+except ImportError:                                   # the suite runs on the standard library too
+    QdrantVectorStore = None
+
+
+def _embedded():
+    folder = tempfile.mkdtemp(prefix="cortex-qdrant-")
+    store = QdrantVectorStore(path=os.path.join(folder, "index", "qdrant"))
+    store._folder = folder
+    return store
+
+
+def _server():
+    store = QdrantVectorStore(url=os.environ["CORTEX_MEMORY_TEST_QDRANT_URL"])
+    for info in store.collections():
+        store.drop_collection(info.name)
+    for name in ("c", "empty"):
+        store.drop_collection(name)
+    return store
+
+
 # Each backend: a name, and a factory giving an empty store.
 BACKENDS = [("in-memory", InMemoryVectorStore)]
+if QdrantVectorStore is not None:
+    BACKENDS += [("qdrant-memory", lambda: QdrantVectorStore()), ("qdrant-embedded", _embedded)]
+    if os.environ.get("CORTEX_MEMORY_TEST_QDRANT_URL"):
+        BACKENDS.append(("qdrant-server", _server))
 # Each embedder with a tokenizer, for the window's contract.
 EMBEDDERS = [("hash-128", lambda: HashEmbedder(window=128)), ("hash-512", lambda: HashEmbedder(window=512))]
 
@@ -49,6 +80,12 @@ class Contract:
         self.store.ensure_collection("c", model_id=EMBEDDER.model_id, dimension=EMBEDDER.dimension, sparse=True)
         self.store.upsert("c", [point(k, t, source="s1" if k < "d" else "s2", n=i, flag=i % 2 == 0)
                                 for i, (k, t) in enumerate(sorted(TEXTS.items()))])
+
+    def tearDown(self):
+        if hasattr(self.store, "close"):
+            self.store.close()
+        if hasattr(self.store, "_folder"):
+            shutil.rmtree(self.store._folder, ignore_errors=True)
 
     def query(self, text, sparse=True):
         return Query(EMBEDDER.embed_query(text), SPARSE.encode_query(text) if sparse else None)
@@ -81,7 +118,8 @@ class Contract:
         q = self.query("release gate version")
         for hit in self.store.search("c", q, limit=5):
             expected = cosine(q.dense, EMBEDDER.embed_query(hit.payload["text"]))
-            self.assertAlmostEqual(hit.dense_score, expected, places=9)
+            # Stores keep vectors as 32-bit floats: six places, never more.
+            self.assertAlmostEqual(hit.dense_score, expected, places=6)
 
     def test_hybrid_fuses_by_reciprocal_rank(self):
         self.assertIn("hybrid", self.store.capabilities)
@@ -186,6 +224,53 @@ class ReferenceSparseScoreTest(unittest.TestCase):
         self.assertAlmostEqual(scores["a"], 2.0 * idf(2) + 1.0 * idf(1))
         self.assertAlmostEqual(scores["b"], 1.0 * idf(2))
         self.assertIsNone(scores["c"])
+
+
+class QdrantSparseScore:
+    """qdrant's sparse score: the reference's IDF formula, computed at query time from every point
+    holding a sparse vector — filtered or not —, and the score a sparse search alone gives."""
+
+    factory = None
+
+    def setUp(self):
+        self.store = self.factory()
+        self.store.ensure_collection("c", model_id="m", dimension=2, sparse=True)
+        self.store.upsert("c", [Point("a", (1.0, 0.0), SparseVector((1, 2), (2.0, 1.0)), {"s": "x"}),
+                                Point("b", (0.0, 1.0), SparseVector((1,), (1.0,)), {"s": "y"}),
+                                Point("c", (1.0, 1.0), SparseVector((3,), (1.0,)), {"s": "y"}),
+                                Point("d", (1.0, 1.0), None, {"s": "y"})])
+        self.query = Query((1.0, 0.0), SparseVector((1, 2), (1.0, 1.0)))
+
+    def tearDown(self):
+        self.store.close()
+        if hasattr(self.store, "_folder"):
+            shutil.rmtree(self.store._folder, ignore_errors=True)
+
+    def test_the_idf_is_the_collection_s_at_query_time(self):
+        idf = lambda n: math.log((3 - n + 0.5) / (n + 0.5) + 1)              # noqa: E731 — 3 points hold a sparse vector
+        scores = {h.id: h.sparse_score for h in self.store.search("c", self.query, limit=4)}
+        self.assertAlmostEqual(scores["a"], 2.0 * idf(2) + 1.0 * idf(1), places=5)
+        self.assertAlmostEqual(scores["b"], 1.0 * idf(2), places=5)
+        filtered = self.store.search("c", self.query, limit=4, where=Filter((Match("s", "x"),)))
+        self.assertAlmostEqual(filtered[0].sparse_score, scores["a"], places=6, msg="a filter never changes the IDF")
+        self.store.upsert("c", [Point("e", (0.0, 1.0), SparseVector((5,), (1.0,)), {"s": "y"})])
+        again = {h.id: h.sparse_score for h in self.store.search("c", self.query, limit=5)}
+        self.assertGreater(again["a"], scores["a"], "one more point moves the IDF: it is computed at query time")
+
+    def test_the_score_is_a_sparse_search_s(self):
+        response = self.store.client.query_points(
+            "c", query=__import__("qdrant_client").models.SparseVector(indices=[1, 2], values=[1.0, 1.0]),
+            using="sparse", limit=10, with_payload=True)
+        alone = {p.payload.get("_cortex_id"): p.score for p in response.points}
+        for hit in self.store.search("c", self.query, limit=4):
+            if hit.sparse_rank is not None:
+                self.assertEqual(hit.sparse_score, alone[hit.id])
+
+
+for _name, _factory in BACKENDS:
+    if _name.startswith("qdrant"):
+        globals()[f"QdrantSparseScoreTest_{_name.replace('-', '_')}"] = type(
+            f"QdrantSparseScoreTest_{_name}", (QdrantSparseScore, unittest.TestCase), {"factory": staticmethod(_factory)})
 
 
 class EmbedderContractTest(unittest.TestCase):
