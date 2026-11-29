@@ -101,6 +101,7 @@ class Hit:
     score: float                 # higher is closer; fused when the query is hybrid
     dense_score: float           # the cosine similarity to the query, on every hit
     sparse_rank: int | None      # the hit's rank in the sparse list, from 1; None when it is not in it, or the query is dense
+    sparse_score: float | None   # the hit's score in that list, as the store ranked it; None with sparse_rank
     payload: Mapping[str, Any]   # the chunk's text is its "text" field (§3.4)
 
 class Embedder(Protocol):
@@ -132,7 +133,7 @@ class VectorStore(Protocol):
 - **Documents and queries embed apart.** Multilingual models of the e5 family want a prefix that differs (`query:`, `passage:`); an `Embedder` hides it.
 - **A `Filter`** is the common denominator: equality on a keyword field, membership in a list (`any_of`), and their conjunction. Nothing else — no range, no full text, no negation, no null in 1.11.0: a field that may be empty holds `""`, which a filter matches like any value. Each backend translates it; pgvector would to a `WHERE`, Chroma to its `where`.
 - **A `Query`** holds a dense vector, and a sparse one when the store has `hybrid`. A store without it searches the dense one and says so in each hit (`score == dense_score`).
-- **`dense_score` is on every hit, hybrid included.** A fused query returns ranks, not cosines; the store then reads the hits' dense vectors and computes their cosine to the query's. The contract suite checks it against a cosine computed apart.
+- **Each hit keeps its score in each list.** A hybrid search runs the dense list and the sparse one, and fuses them itself by reciprocal rank, so that the scores of both survive the fusion. `dense_score` is on every hit: a hit found by the sparse list alone has its cosine computed from its stored vector. `sparse_score` is the score the sparse list gave, never one recomputed: qdrant applies the IDF modifier at query time, from the collection's statistics, so a stored sparse vector alone cannot give it. The contract suite checks `dense_score` against a cosine computed apart, and `sparse_score` against the score of a sparse search alone.
 - **`ensure_collection` refuses a collection that exists with another `model_id` or dimension.** Vectors of two models are never compared (§3.4).
 - Errors are one exception, `VectorStoreError`, whose message names what failed and what to do.
 
@@ -187,7 +188,7 @@ The backend wraps `qdrant-client`, in three modes:
 | in memory | `:memory:` | tests |
 
 - **Embedded mode holds a lock on its folder**: one process at a time. Only the service opens it (§3.8); every other command is its client. #431 builds on that to let several IDEs share one service.
-- **Hybrid** is two named vectors per point, `dense` (cosine) and `sparse` (with qdrant's IDF modifier), queried with a prefetch of each and reciprocal-rank fusion. Embedded mode fuses too, filters included — checked with `qdrant-client` 1.20.0 on 2026-11-29 — so the three modes run one code path; the backend requires that version or later.
+- **Hybrid** is two named vectors per point, `dense` (cosine) and `sparse` (with qdrant's IDF modifier, applied at query time). The backend sends both searches in one batch call, filters included, and fuses their lists by reciprocal rank as the reference store does (§3.1): qdrant's own fusion returns ranks alone, and the cut of §3.7 needs each list's score. Embedded mode answers a batch with filters as the server does — checked with `qdrant-client` 1.20.0 on 2026-11-29 — so the three modes run one code path; the backend requires that version or later.
 - **Payload indexes** on the fields of §3.4, `source` as a tenant index on a server. Embedded mode has no use for them, and qdrant warns when one is asked of it: the backend creates none there.
 - **Scale.** Embedded mode searches by brute force, and qdrant warns past 20,000 points. A project's spec and docs are a few thousand chunks; a team's memories may grow past it — the server is the answer, and `cortex-memory status` says when a collection nears the mark.
 - Snapshots, quantization and the rest stay with qdrant: reachable on the server with its own tools, never part of the contract.
@@ -204,8 +205,8 @@ The backend wraps `qdrant-client`, in three modes:
 
 `search(query, limit, where)` embeds the query, searches, and returns hits with their payload and text. Two rules hold for every caller:
 
-- **A cut reads two numbers, never the fused score**, whose scale is ranks: a hit is kept when its `dense_score` reaches a threshold *t*, **or** its `sparse_rank` is within *r*. The second keeps what only the words find — a command's name, an error code — which a cosine may score low. The values are #39's to set, with every token budget (`memory.recall.min_score`, `memory.recall.max_tokens`): the engine returns what it found, ordered, with the numbers needed to cut it.
-- **The bench gives the defaults**: for each model, precision and recall on the gold set against *t* and *r*, so that #39 picks its defaults from a curve, not a guess.
+- **A cut reads each list's numbers, never the fused score**, whose scale is ranks: a hit is kept when its `dense_score` reaches a threshold *t*, **or** its `sparse_rank` is within *r* **and** its `sparse_score` reaches *s*. The second keeps what only the words find — a command's name, an error code — which a cosine may score low; its score keeps a query with no answer from always returning the *r* first words' hits: a query that matches nothing returns nothing. The values are #39's to set, with every token budget (`memory.recall.min_score`, `memory.recall.max_tokens`): the engine returns what it found, ordered, with the numbers needed to cut it.
+- **The bench gives the defaults**: for each model, precision and recall on the gold set against *t*, *r* and *s*, and the share of questions with no answer that return nothing, so that #39 picks its defaults from a curve, not a guess.
 - **Results name their source** — `source`, its role, `path`, `heading`, `spec_version` — so an agent can open the file and quote it, and a reader can check it.
 
 ### 3.8 The component — `cortex-memory`
@@ -242,7 +243,7 @@ Each has a flag of the same name, but for the tokens and keys: a flag would show
 **The service** is the only process that opens the store, for two reasons: embedded qdrant admits one process on its folder (§3.5), and a model takes seconds to load, which a service pays once rather than every command. It speaks two things over HTTP:
 
 - **MCP**, streamable HTTP at `/mcp`, the tools an agent sees. Nothing an agent sees writes:
-  - `search(query, sources, limit = 8, class = [])` — `sources` the sources to search in (§3.4), each with its checkout's path when the service is local, and its role in the project — `spec`, `team`, `service` and its alias, `developer`; `limit` at most 50; `class` `cascade`, `docs` or both. It returns the hits, each with `text`, `source`, its role, `path`, `heading`, `class`, `spec_version`, `score`, `dense_score` and `sparse_rank`. A filter on a layer or a service is the caller's: it names fewer sources.
+  - `search(query, sources, limit = 8, class = [])` — `sources` the sources to search in (§3.4), each with its checkout's path when the service is local, and its role in the project — `spec`, `team`, `service` and its alias, `developer`; `limit` at most 50; `class` `cascade`, `docs` or both. It returns the hits, each with `text`, `source`, its role, `path`, `heading`, `class`, `spec_version`, `score`, `dense_score`, `sparse_rank` and `sparse_score`. A filter on a layer or a service is the caller's: it names fewer sources.
   - `status(sources = [])` — the version, the API version, the model, and per source its points per class and its last indexing.
 - **An indexing API**, JSON at `/v1/`: list a source's sections with their keys — path, heading path, occurrence — and hashes; locally, upsert and delete sections; on a server, push a commit with the source's full list of sections (§3.4). `cortex-memory index` pushes only what changed. Agents never see it.
 
@@ -273,7 +274,7 @@ The bench is how every choice of this record is made, and how the next records a
 - **Per bucket.** Each number is reported for each bucket. A bucket's 25 questions give an interval near ±15 points, narrower as two setups agree on more of them: the buckets decide the gate's superiority and non-inferiority, and hybrid's verdict on the identifiers (§3.6); every finer choice is made on all the questions.
 - The corpus and the gold set are in French in part: phase 1 excludes them, by path, from the English-only check (`bin/check-english.sh`).
 - **Answers**, optional (`--answers`), run by hand, never in CI: a model answers each question three ways — with no context, with the gold sections, with what the retriever returned — and a judge scores each against the reference answer. The judge is pinned: its model id, its rubric (`memory/bench/rubric.md`), three runs a question, the median kept, all written with the results. These are MeMo's two bounds: the retriever's score is placed between them.
-- **Thresholds**: precision and recall against the cut of §3.7, for each model.
+- **Thresholds**: precision and recall against the cut of §3.7 — *t*, *r* and *s* swept —, for each model; the gold set also holds questions whose answer the corpus does not hold, outside the buckets and left out of recall, which the cut should leave empty.
 - **Results** are a table in `docs/memory/bench.md`: the date, the commit, the models and the chunk size each was given, each number measured. A release that changes the default model, the fusion or the overlap records a new line, and the reason.
 - CI runs the bench on the test embedder, to keep the harness working. The real models run by dispatch (`memory-bench`), on Linux.
 
