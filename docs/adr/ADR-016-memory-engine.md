@@ -107,7 +107,8 @@ class Embedder(Protocol):
     model_id: str                # stable and versioned: "fastembed:<model>", "openai-compatible:<host>/<model>"
     dimension: int
     window: int                  # the most tokens a text may hold before the model truncates it
-    def split(self, text: str, *, overlap: int) -> list[str]: ...   # pieces of at most `window` tokens
+    def count(self, text: str) -> int: ...                           # tokens, as the model counts them
+    def split(self, text: str, *, budget: int, overlap: int) -> list[str]: ...   # pieces of at most `budget` tokens
     def embed_documents(self, texts: Sequence[str]) -> list[tuple[float, ...]]: ...
     def embed_query(self, text: str) -> tuple[float, ...]: ...
 
@@ -127,7 +128,7 @@ class VectorStore(Protocol):
     def drop_collection(self, name: str) -> None: ...
 ```
 
-- **An `Embedder` splits by its own tokens.** `split` counts with the model's tokenizer; an embedder without one — an external endpoint — counts four characters a token, against the window its configuration gives.
+- **An `Embedder` splits by its own tokens.** `count` and `split` use the model's tokenizer; an embedder without one — an external endpoint — counts four characters a token, against the window its configuration gives.
 - **Documents and queries embed apart.** Multilingual models of the e5 family want a prefix that differs (`query:`, `passage:`); an `Embedder` hides it.
 - **A `Filter`** is the common denominator: equality on a keyword field, membership in a list (`any_of`), and their conjunction. Nothing else — no range, no full text, no negation, no null in 1.11.0: a field that may be empty holds `""`, which a filter matches like any value. Each backend translates it; pgvector would to a `WHERE`, Chroma to its `where`.
 - **A `Query`** holds a dense vector, and a sparse one when the store has `hybrid`. A store without it searches the dense one and says so in each hit (`score == dense_score`).
@@ -140,7 +141,7 @@ The `Embedder` is a provider abstraction. The multi-provider record (#40) will a
 ### 3.2 The reference backend and the contract suite
 
 - **`cortex_core.vectors.InMemoryVectorStore`**, pure Python, brute-force cosine, `hybrid` included (reciprocal-rank fusion done in Python). It is the specification in code: every behaviour the contract states, it has. Tests use it, and so does the bench's harness.
-- **A contract suite**, in `memory/tests/contract/`, parametrized over every backend: idempotent upsert, ordering and ties, each filter form, deletion by id and by filter, a model mismatch refused, Unicode payloads, an empty collection, the capability flags telling the truth (a store that claims `hybrid` fuses). A new backend is accepted when it passes the suite, nothing else.
+- **A contract suite**, in `memory/tests/contract/`, parametrized over every backend: idempotent upsert, ordering and ties, each filter form, deletion by id and by filter, a model mismatch refused, Unicode payloads, an empty collection, the capability flags telling the truth (a store that claims `hybrid` fuses). For each embedder, every text as embedded — prefix and heading path included — holds in its `window`. A new backend is accepted when it passes the suite, nothing else.
 - A **deterministic test embedder** — hashed character n-grams to a fixed dimension — lets the suite and CI run without downloading a model. It is never offered to users.
 
 ### 3.3 Where things live
@@ -166,7 +167,7 @@ The `Embedder` is a provider abstraction. The multi-provider record (#40) will a
   None needs a registry entry: ADR-011's names are per machine.
 - **The docs roots** are the `docs/` folder of each source that has one, unless `CORTEX_MEMORY_DOCS` (or `--docs`, several joined by the system's path separator) names others. #431 turns it into a key.
 
-- **A client sends sections; the service chunks them.** A client splits a markdown file at its headings and sends each section with its heading path and its hash. The service, which alone knows the model that embeds — locally as on a server — splits each section with that embedder's `split`, to the model's window — 128 tokens for both `paraphrase-multilingual` models, 512 for `multilingual-e5-large` — with an overlap of an eighth of it, and puts the heading path in front of each chunk, so that it reads alone. A section of one chunk is the common case.
+- **A client sends sections; the service chunks them.** A client splits a markdown file at its headings and sends each section with its heading path and its hash. The service, which alone knows the model that embeds — locally as on a server — splits each section with that embedder's `split`, so that each chunk — with the heading path in front of it, so that it reads alone, and the model's own prefix, e5's `passage: ` — holds in the model's window: the budget is the window less the tokens of both. The window is 128 tokens for both `paraphrase-multilingual` models and 512 for `multilingual-e5-large`; `potion-multilingual-128M`, a static model with none, is given 512. Pieces overlap by an eighth of the window. A section of one chunk is the common case.
 - **The payload** of each chunk: `kind` (`document`), `source`, `ref` (the branch indexed, `""` locally), `layer` (`spec`, `team`, `service`, `developer`, `docs`), `service` (its alias, or `""`), `path` (relative to its source), `heading`, `chunk` (its ordinal in the section), `text` (the chunk's), `spec_version`, `hash` (SHA-256 of the section's text), `indexed_at`. `kind`, `source`, `ref`, `layer` and `service` are indexed fields where the store has `payload_index`; `source` is the tenant field on a server.
 - **A point's id** is a UUID v5 of `source`, `ref`, `path`, heading path, ordinal — the occurrence of that heading path in the file, from 0, so that two sections of one title differ — and `chunk`: the same section keeps its ids across runs and clones.
 - **Indexing is incremental.** A section whose `hash` did not change is neither sent nor embedded again; the points of a section or a file that is gone — from the working tree locally, from the pushed commit on a server — are deleted. A full rebuild is `cortex-memory index --rebuild`.
@@ -271,7 +272,7 @@ The bench is how every choice of this record is made, and how the next records a
 - The corpus and the gold set are in French in part: phase 1 excludes them, by path, from the English-only check (`bin/check-english.sh`).
 - **Answers**, optional (`--answers`), run by hand, never in CI: a model answers each question three ways — with no context, with the gold sections, with what the retriever returned — and a judge scores each against the reference answer. The judge is pinned: its model id, its rubric (`memory/bench/rubric.md`), three runs a question, the median kept, all written with the results. These are MeMo's two bounds: the retriever's score is placed between them.
 - **Thresholds**: precision and recall against the cut of §3.7, for each model.
-- **Results** are a table in `docs/memory/bench.md`: the date, the commit, the models, each number measured. A release that changes the default model, the fusion or the overlap records a new line, and the reason.
+- **Results** are a table in `docs/memory/bench.md`: the date, the commit, the models and the chunk size each was given, each number measured. A release that changes the default model, the fusion or the overlap records a new line, and the reason.
 - CI runs the bench on the test embedder, to keep the harness working. The real models run by dispatch (`memory-bench`), on Linux.
 
 ### 3.10 Distribution and versions
