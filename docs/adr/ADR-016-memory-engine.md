@@ -233,7 +233,8 @@ It speaks to an embedded store in its volume, or to a qdrant server of the team'
 The bench is how every choice of this record is made, and how the next records are checked.
 
 - **A gold set**, `memory/bench/gold.jsonl`, drawn from this repository: at least 80 questions, in French and in English, each naming the sections that answer it (`path` and heading) and a reference answer of a few lines. Written by hand, reviewed like code; a question whose answer moves follows it.
-- **Retrieval**, deterministic: recall@5, recall@10 and MRR for a retriever, plus the time to index and to query, and the size on disk. Two baselines frame it: **today's**, what an agent finds by name — the stem match of the runtime, a lexical BM25 in the standard library — and **perfect retrieval**, recall 1 by construction, which the answers level uses.
+- **Retrieval**, deterministic: recall@5, recall@10 and MRR for a retriever, plus the time to index and to query, and the size on disk. Three baselines frame it: **the stem match**, what an agent of the runtime finds by name today; **a lexical BM25** in the standard library, what any search would do without a model; and **perfect retrieval**, recall 1 by construction, which the answers level uses.
+- **The gate.** The engine earns its weight only by beating BM25: phase 3 is accepted when the chosen setup beats BM25 on recall@10 by at least 5 points. If no setup does, phase 3 stops there, and the contributor who carries the record writes the go or the no-go in §9 before phase 4 starts — ship the lexical retriever behind the same interfaces, or revise this record.
 - **Answers**, optional (`--answers`), run by hand, never in CI: a model answers each question three ways — with no context, with the gold sections, with what the retriever returned — and is judged against the reference answers. These are MeMo's two bounds: the retriever's score is placed between them.
 - **Results** are a table in `docs/memory/bench.md`: the date, the commit, the models, each number measured. A release that changes the default model, the fusion or the overlap records a new line, and the reason.
 - CI runs the bench on the test embedder, to keep the harness working. The real models run by dispatch (`memory-bench`), on Linux.
@@ -257,7 +258,7 @@ The bench is how every choice of this record is made, and how the next records a
 
 ### Phase 1 — The bench
 
-The gold set; the harness, which measures any retriever given as `(query, k) → sources`; the two baselines, today's and perfect retrieval; the `--answers` level; `docs/memory/bench.md` with today's numbers. **Accepted when** the harness reports recall@5, recall@10 and MRR for both baselines on the gold set, run twice with the same numbers, and the answers level has been run once by hand with its results recorded.
+The gold set; the harness, which measures any retriever given as `(query, k) → sources`; the three baselines — the stem match, BM25, perfect retrieval; the `--answers` level; `docs/memory/bench.md` with today's numbers. **Accepted when** the harness reports recall@5, recall@10 and MRR for the three baselines on the gold set, run twice with the same numbers, and the answers level has been run once by hand with its results recorded.
 
 ### Phase 2 — The interfaces
 
@@ -265,7 +266,7 @@ The gold set; the harness, which measures any retriever given as `(query, k) →
 
 ### Phase 3 — qdrant and the embedders
 
-The qdrant backend in its three modes; fastembed, dense and sparse; the OpenAI-compatible embedder; the bench run on each candidate. **Accepted when** qdrant passes the contract suite embedded, in memory and against a server in CI, on Linux, macOS and Windows for the embedded mode; the default model and hybrid's verdict are chosen from recorded numbers; and the chosen setup beats today's baseline on recall@10.
+The qdrant backend in its three modes; fastembed, dense and sparse; the OpenAI-compatible embedder; the bench run on each candidate. **Accepted when** qdrant passes the contract suite embedded, in memory and against a server in CI, on Linux, macOS and Windows for the embedded mode; the default model and hybrid's verdict are chosen from recorded numbers; and the chosen setup beats BM25 on recall@10 by at least 5 points — or the no-go of §3.9 is written.
 
 ### Phase 4 — The component
 
