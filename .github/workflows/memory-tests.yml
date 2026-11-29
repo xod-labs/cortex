@@ -1,0 +1,92 @@
+name: memory tests
+
+# The memory engine's bench (ADR-016 §3.9). Its gold set names sections of the spec and the docs,
+# so a change to them runs it too: a question whose answer moves must follow it.
+on:
+  push:
+    branches: [main, "release/**", "[0-9]+.x"]     # a pull request's branch runs as a pull request, once
+  pull_request:
+  merge_group:
+
+# A pull request's run is moot once its branch is pushed again: it is cancelled. On main, a release
+# branch or a line's branch, a run in progress is never cut short.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # No `paths` filter: a check that GitHub never starts stays pending, and a pull request that needs
+  # it can never merge (ADR-009 §3.10). This job reads what changed; the jobs below are skipped
+  # when nothing they test did, which GitHub counts as passing, and the summary reports for them.
+  changes:
+    name: changes
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.changes.outputs.run }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0               # the merge base of the change
+          persist-credentials: false   # nothing here pushes: the token stays out of .git/config
+      - id: changes
+        uses: ./.github/actions/changes
+        with:
+          base: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
+          head: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha || github.sha }}
+          # the component, and the corpus its gold set names; the action that says what changed
+          paths: |
+            memory/**
+            agents/**
+            docs/**
+            project-overview.md
+            project-context.md
+            .github/actions/changes/**
+            .github/workflows/memory-tests.yml
+
+  test:
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
+    name: cortex-memory (${{ matrix.label }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The Python the image ships — whatever `ubuntu-latest` is — and the floor of
+          # pyproject.toml, 3.11, as the CLI and the runtime have. A floor CI never runs on is a
+          # claim, not a guarantee.
+          - { label: "Ubuntu, image's Python", python-version: "" }
+          - { label: "Python 3.11", python-version: "3.11" }
+    steps:
+      - uses: actions/checkout@v7
+
+      - if: matrix.python-version != ''
+        uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      # Phase 1 is standard library only: the bench runs from source, nothing installed.
+      - name: Run the bench's suite, and check the gold set
+        working-directory: memory
+        run: |
+          python3 --version
+          python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))'
+          python3 -m unittest discover -s tests -v
+          python3 -m cortex_memory.bench check
+          python3 -m cortex_memory.bench run
+
+  # The one check the ruleset requires of this workflow, by a name no matrix changes: it passes
+  # when each job it needs passed or was skipped, and fails on any other result — `abandoned` too,
+  # which GitHub gives a job no runner took (ADR-009 §3.10, #236).
+  summary:
+    name: memory tests
+    if: always()
+    needs: [changes, test]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Every job passed, or was skipped
+        env:
+          RESULTS: ${{ toJSON(needs.*.result) }}
+        run: |
+          echo "$RESULTS"
+          echo "$RESULTS" | jq -e 'all(.[]; . == "success" or . == "skipped")' > /dev/null
