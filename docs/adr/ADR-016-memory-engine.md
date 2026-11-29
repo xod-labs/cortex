@@ -1,0 +1,314 @@
+# ADR-016 — The memory engine: a `VectorStore`, an `Embedder`, and the component that runs them
+
+- **Status:** Proposed
+- **Date:** 2026-11-29 (proposed, with the arbitrations of 2026-11-29 recorded in #38, §2)
+- **Authors:** Cortex maintainers (initiated by the maintainer, drafted by @Oolon)
+- **Affects:** `core/cortex_core/` (the two interfaces), a new `memory/` directory (the `xodlabs-cortex-memory` distribution, the `cortex-memory` command, its image), `.github/workflows/release.yml`, `.github/workflows/pypi.yml`, `docs/`
+- **Relates to:** [ADR-003](ADR-003-persistence-state-layer.md) §2 (the firewall: what lives in git, what lives in a store) · [ADR-007](ADR-007-cortex-core.md) §3.3 (the core, standard library only) and §9 (its distribution's name) · [ADR-008](ADR-008-cortex-binary.md) (the binary, which this record does not change) · [ADR-009](ADR-009-release-cycle.md) §3.4 (the draft a maintainer publishes) · [#38](https://github.com/xod-labs/cortex/issues/38) · [#431](https://github.com/xod-labs/cortex/issues/431) (the entry, next record)
+
+## Size
+
+| Criterion | Score | Why |
+|---|---|---|
+| Phases | M (2) | four phases: the bench, the interfaces, qdrant and the embedders, the component |
+| Public surface | L (3) | the `cortex-memory` command and its six subcommands, its environment variables, the service's MCP tools and indexing API, the image, two distributions on PyPI |
+| User files Cortex writes | S (1) | none: the engine writes only its own data folder |
+| Environment matrix | M (2) | the three systems, embedded or server, the image |
+| Existing ADRs touched | M (2) | ADR-003; ADR-007, whose distribution gets a real version; ADR-009, whose published release now triggers a publication to PyPI and to a registry |
+
+**10 — M.** Budget: 3 review passes, 2 counter-review rounds each, 60 commits. It is the only record of 1.11.0: the release's size is the record's.
+
+Split: done before this text. #38 whole — the engine, `cortex mcp`, the `memory.*` keys, the registration in each tool, `cortex search` — scored **15 — L**. The contributor who carries it split it on 2026-11-29 into two records, as #98 was: this one, the engine, and the entry, #431 (1.12.0). The cut follows the code: the binary refuses a key it does not know, so whatever reaches the configuration cascade changes the binary, ADR-013 and the tools' files; the engine changes none of them.
+
+---
+
+## 1. Context
+
+An agent of Cortex knows what the cascade puts in front of it: the bootstrap, the role, the capabilities that the project's context names, and the files it opens. It finds the rest by name. The runtime matches a capability by its file's stem (`runtime/cortex_runtime/context.py`): `databases/postgresql.md` answers "postgresql", never "Postgres". An assistant in an IDE greps, or reads what the bootstrap points at. Neither finds a passage by what it means, and neither can tell which of a hundred ADR sections answers a question.
+
+Wave 1 gives agents a memory: what they learn while working outlives the conversation, at three levels — the developer's, the team's, the spec's (#39, #430). A memory is recalled by meaning, so wave 1 needs, first, a way to store and query vectors. That is this record. It is the foundation the next three stand on, and it is useful alone: searching the spec, the team's layers and the docs by meaning.
+
+Three constraints frame it:
+
+- **The `cortex` binary stays standard library only** (ADR-008). A vector database and an embedding model are hundreds of megabytes of native code; they cannot ride inside an 8 MB binary.
+- **Git defines the agent; a store holds what an agent produces** (ADR-003 §2). A vector index is derived data: it is never where a fact lives.
+- **Measured, not assumed.** *MeMo: Memory as a Model* (arXiv 2605.15156) measures every retrieval setup between two bounds — no context at all, and perfect retrieval. A retrieval that does not beat the first bound costs tokens for nothing; the distance to the second is what tuning can still win.
+
+## 2. Decision
+
+The arbitrations of 2026-11-29, recorded in #38, by the contributor who carries the change:
+
+1. **Two orthogonal, swappable interfaces**, `VectorStore` and `Embedder`, in `cortex_core`, standard library only. They stay at the common denominator of vector stores — upsert, search, delete, a basic filter — so pgvector or Chroma can slot in. What only some backends do sits behind a capability flag.
+2. **qdrant is the first backend**, embedded (a folder, in process) or a server.
+3. **The embedder is local by default** — multilingual, since the team writes in several languages, run on the CPU, nothing leaving the machine. **An external one is optional**, in configuration.
+4. **Search is hybrid**: a dense vector and a sparse, BM25-like one, fused — where the bench shows it beats dense alone.
+5. **A separate, optional component** carries the backends, the embedders and the service: the Python distribution `xodlabs-cortex-memory`, run with `uvx` or `pipx`, and a Docker image, which is also the team server. The main binary does not change in 1.11.0.
+6. **The index is never the truth.** Files are the truth of what is indexed in 1.11.0; the SQL store of #39 will be that of memories. An index can always be dropped and rebuilt from them. One collection per embedding model.
+7. **An evaluation bench comes first**, before any backend: a gold set drawn from this repository, recall@k, and both bounds.
+8. **Sharing never goes through git**, and the entry — how an IDE reaches the engine, and the keys of the cascade that choose local or server — is #431's. Until then the engine is configured by its own flags and environment.
+
+## 3. Detailed contract
+
+### 3.1 The two interfaces — `cortex_core.vectors`
+
+A module of the core, standard library only like the rest of it (ADR-007 §3.3): `typing.Protocol`s and frozen `dataclass`es, no implementation but the reference one (§3.2).
+
+```python
+@dataclass(frozen=True)
+class SparseVector:
+    indices: tuple[int, ...]
+    values: tuple[float, ...]
+
+@dataclass(frozen=True)
+class Point:
+    id: str                      # a UUID, deterministic (§3.4)
+    dense: tuple[float, ...]
+    sparse: SparseVector | None
+    payload: Mapping[str, Any]   # JSON values only
+
+@dataclass(frozen=True)
+class Hit:
+    id: str
+    score: float                 # higher is closer; fused when the query is hybrid
+    dense_score: float           # the cosine similarity to the query, on every hit
+    payload: Mapping[str, Any]   # the chunk's text is its "text" field (§3.4)
+
+class Embedder(Protocol):
+    model_id: str                # stable and versioned: "fastembed:<model>", "openai-compatible:<host>/<model>"
+    dimension: int
+    def embed_documents(self, texts: Sequence[str]) -> list[tuple[float, ...]]: ...
+    def embed_query(self, text: str) -> tuple[float, ...]: ...
+
+class SparseEncoder(Protocol):
+    model_id: str
+    def encode_documents(self, texts: Sequence[str]) -> list[SparseVector]: ...
+    def encode_query(self, text: str) -> SparseVector: ...
+
+class VectorStore(Protocol):
+    capabilities: frozenset[str]   # "hybrid", "payload_index", "server" …
+    def ensure_collection(self, name: str, *, model_id: str, dimension: int, sparse: bool) -> None: ...
+    def upsert(self, collection: str, points: Sequence[Point]) -> None: ...
+    def search(self, collection: str, query: Query, *, limit: int, where: Filter | None = None) -> list[Hit]: ...
+    def delete(self, collection: str, *, ids: Sequence[str] = (), where: Filter | None = None) -> int: ...
+    def count(self, collection: str, where: Filter | None = None) -> int: ...
+    def collections(self) -> list[CollectionInfo]: ...
+    def drop_collection(self, name: str) -> None: ...
+```
+
+- **Documents and queries embed apart.** Multilingual models of the e5 family want a prefix that differs (`query:`, `passage:`); an `Embedder` hides it.
+- **A `Filter`** is the common denominator: equality on a keyword field, membership in a list (`any_of`), and their conjunction. Nothing else — no range, no full text, no negation, no null in 1.11.0: a field that may be empty holds `""`, which a filter matches like any value. Each backend translates it; pgvector would to a `WHERE`, Chroma to its `where`.
+- **A `Query`** holds a dense vector, and a sparse one when the store has `hybrid`. A store without it searches the dense one and says so in each hit (`score == dense_score`).
+- **`dense_score` is on every hit, hybrid included.** A fused query returns ranks, not cosines; the store then reads the hits' dense vectors and computes their cosine to the query's. The contract suite checks it against a cosine computed apart.
+- **`ensure_collection` refuses a collection that exists with another `model_id` or dimension.** Vectors of two models are never compared (§3.4).
+- Errors are one exception, `VectorStoreError`, whose message names what failed and what to do.
+
+The `Embedder` is a provider abstraction. The multi-provider record (#40) will absorb it: it is written knowing that, with nothing a provider mechanism would have to undo.
+
+### 3.2 The reference backend and the contract suite
+
+- **`cortex_core.vectors.InMemoryVectorStore`**, pure Python, brute-force cosine, `hybrid` included (reciprocal-rank fusion done in Python). It is the specification in code: every behaviour the contract states, it has. Tests use it, and so does the bench's harness.
+- **A contract suite**, in `memory/tests/contract/`, parametrized over every backend: idempotent upsert, ordering and ties, each filter form, deletion by id and by filter, a model mismatch refused, Unicode payloads, an empty collection, the capability flags telling the truth (a store that claims `hybrid` fuses). A new backend is accepted when it passes the suite, nothing else.
+- A **deterministic test embedder** — hashed character n-grams to a fixed dimension — lets the suite and CI run without downloading a model. It is never offered to users.
+
+### 3.3 Where things live
+
+| What | Where | Why |
+|---|---|---|
+| The spec, the team's layers, the docs | git | ADR-002, ADR-003: they define the agent |
+| The vector index | the engine's data folder, or the team server | derived, rebuildable, operational (ADR-003) |
+| The models | the data folder's `models/`, or baked in the image | downloaded once, never in a project |
+| The service's address and token | the data folder's `service.json`, mode 0600 | per machine, never committed |
+
+The data folder is `CORTEX_MEMORY_HOME`, by default `memory/` in Cortex's store (`~/.cortex/memory`, under `CORTEX_HOME` when set). `cortex prune` does not touch it.
+
+### 3.4 What 1.11.0 indexes, and how
+
+1.11.0 indexes **documents**: the files a project's resolution reads — the spec's layers, the team's, each service's, the developer's — read through `cortex_core` (ADR-007), and the markdown files under the project's `docs/`. Memories come with #39.
+
+- **A chunk is a markdown section**: split at headings; a section longer than 1,500 characters split again, with a 200-character overlap; a short one kept whole. The budget is fixed, not the embedder's: the client that chunks does not always know the model that embeds (§3.8). Each chunk carries its heading path in front of its text, so a section reads alone. The bench checks the budget against each candidate model's window (§3.6).
+- **A project's identity** is `CORTEX_MEMORY_PROJECT` (or `--project`) when set; otherwise, locally, the project root's `origin` remote, normalised (scheme, credentials and `.git` dropped: `github.com/xod-labs/cortex`), and the root's absolute path when it has none. It is the same on every clone of a repository, and needs no registry entry (ADR-011's names are per machine). Against a server it must be set explicitly, or be a remote: a path is refused there.
+- **The payload** of each chunk: `kind` (`document`), `project`, `ref` (the branch indexed, `""` locally), `layer` (`spec`, `team`, `service`, `developer`, `docs`), `service` (its alias, or `""`), `path` (relative to the project, or to the spec), `heading`, `text`, `spec_version`, `hash` (SHA-256 of the text), `indexed_at`. `kind`, `project`, `ref`, `layer` and `service` are indexed fields where the store has `payload_index`; `project` is the tenant field on a server.
+- **A point's id** is a UUID v5 of `project`, `ref`, `path`, heading path and ordinal: the same section keeps its id across runs and clones.
+- **Indexing is incremental.** A chunk whose `hash` did not change is not embedded again; the points of a section or a file that is gone — from the working tree locally, from the ref's tree on a server — are deleted. A full rebuild is `cortex-memory index --rebuild`.
+- **A server holds committed text only.** Pushed to a server, the `developer` layer is never sent: a developer's own `project-overview.md` and `project-context.md` stay on their machine, as memories stay private until #39 and #430 say otherwise. The server holds one ref per project — `CORTEX_MEMORY_REF`, by default the remote's default branch — and `index` pushes only from a clean checkout of that ref, saying why it refuses otherwise. Two developers who push the same commit push the same ids and hashes: they converge, and neither deletes what the other holds.
+- **A collection** is named `cortex_documents__<model slug>`, records its `model_id` and dimension, and holds one model's vectors. Changing the model creates a new collection and rebuilds it from the files; the old one is listed by `cortex-memory status` and dropped by `cortex-memory index --drop-stale`.
+
+### 3.5 qdrant
+
+The backend wraps `qdrant-client`, in three modes:
+
+| Mode | Opened with | For |
+|---|---|---|
+| embedded | `path=<data folder>/qdrant` | one developer's machine, no server |
+| server | `url=`, and an API key from the environment | the team server, the image (§3.8) |
+| in memory | `:memory:` | tests |
+
+- **Embedded mode holds a lock on its folder**: one process at a time. Only the service opens it (§3.8); every other command is its client. #431 builds on that to let several IDEs share one service.
+- **Hybrid** is two named vectors per point, `dense` (cosine) and `sparse` (with qdrant's IDF modifier), queried with a prefetch of each and reciprocal-rank fusion. Embedded mode fuses too, filters included — checked with `qdrant-client` 1.20.0 on 2026-11-29 — so the three modes run one code path; the backend requires that version or later.
+- **Payload indexes** on the fields of §3.4, `project` as a tenant index on a server. Embedded mode ignores them; that is a no-op, not an error.
+- **Scale.** Embedded mode searches by brute force, and qdrant warns past 20,000 points. A project's spec and docs are a few thousand chunks; a team's memories may grow past it — the server is the answer, and `cortex-memory status` says when a collection nears the mark.
+- Snapshots, quantization and the rest stay with qdrant: reachable on the server with its own tools, never part of the contract.
+
+### 3.6 Embedders
+
+- **Local, the default**: fastembed — ONNX on the CPU, no PyTorch, no GPU. The default model is the bench's choice (phase 3) among the four multilingual models fastembed 0.9.1 serves — `intfloat/multilingual-e5-large` (1024 dimensions, 2.24 GB), `sentence-transformers/paraphrase-multilingual-mpnet-base-v2` (768, 1.0 GB), `minishlab/potion-multilingual-128M` (256, 0.51 GB), `sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2` (384, 0.22 GB): the best recall@10 on the gold set, with a query embedded in under 100 ms on CI's Linux runner; of two models within one point of recall@10, the smaller wins. The number lands in the docs, from measurement.
+- **The sparse encoder** is fastembed's BM25 (`Qdrant/bm25`) — its stemmer is set per language, so the bench measures it with French and English text alike — or `Qdrant/minicoil-v1`, chosen by the same bench: hybrid ships on only if it beats dense alone on recall@10; otherwise `sparse` is off and the capability unused.
+- **External, optional**: any endpoint that speaks the OpenAI-compatible `POST /v1/embeddings` — OpenAI, Mistral, a local Ollama or vLLM, a gateway. Called with the standard library's HTTP client; its key is read from an environment variable whose name the configuration gives, never from a file. Choosing it sends the indexed text to that endpoint, and the docs say so where it is set.
+- **Models download once**, into the data folder's `models/`. A machine with no network is given a folder (`CORTEX_MEMORY_MODELS`); the image carries the default model already.
+- **A shared store has one embedder.** The service computes every vector it stores, from text: a client never sends vectors. Two developers on one server cannot mix models. With `CORTEX_MEMORY_URL` set, the embedder settings are the server's; a client that sets them too is refused, naming the server's model from its `status`.
+
+### 3.7 Search
+
+`search(query, limit, where)` embeds the query, searches, and returns hits with their payload and text. Two rules hold for every caller:
+
+- **A threshold reads `dense_score`**, the cosine similarity, never the fused score, whose scale is ranks. The threshold itself — and every token budget — is #39's (`memory.recall.min_score`, `memory.recall.max_tokens`): the engine returns what it found, ordered, with the numbers needed to cut it.
+- **Results name their source** — `path`, `heading`, `layer`, `spec_version` — so an agent can open the file and quote it, and a reader can check it.
+
+### 3.8 The component — `cortex-memory`
+
+A directory of the repository, `memory/`, built as the distribution `xodlabs-cortex-memory`, importing `cortex_memory`, Python 3.11 or later. It depends on `xodlabs-cortex-core`, `qdrant-client` 1.20.0 or later, `fastembed`, and the MCP SDK (`mcp`). Its command:
+
+| Command | Does |
+|---|---|
+| `cortex-memory index [--rebuild] [--drop-stale]` | indexes the project at the working directory (§3.4), incrementally |
+| `cortex-memory search <query> [--limit N] [--layer …] [--service …] [--json]` | searches it; `--json` for scripts and, later, the cockpit |
+| `cortex-memory status [--json]` | collections, models, points per project and layer, size on disk, the service |
+| `cortex-memory serve [--host] [--port]` | runs the service in the foreground — the image's command |
+| `cortex-memory mcp` | the agent's tools over stdio, for one IDE that declares it by hand |
+| `cortex-memory bench [--embedder …] [--answers]` | the bench (§3.9) |
+
+Run without a tool: `uvx --from xodlabs-cortex-memory cortex-memory …`, or `pipx install xodlabs-cortex-memory`.
+
+**Settings**, until #431 maps the cascade onto them:
+
+| Setting | Means |
+|---|---|
+| `CORTEX_MEMORY_HOME` | the data folder (§3.3) |
+| `CORTEX_MEMORY_PROJECT`, `CORTEX_MEMORY_REF` | the project's identity and, on a server, its ref (§3.4) |
+| `CORTEX_MEMORY_URL` | a server: when set, every command is its client, and nothing local starts |
+| `CORTEX_MEMORY_TOKEN`, `CORTEX_MEMORY_INDEX_TOKEN` | a server's read token and its index token (below) |
+| `CORTEX_MEMORY_EMBEDDER` | `local`, the default, or `openai-compatible` |
+| `CORTEX_MEMORY_EMBEDDER_URL`, `CORTEX_MEMORY_EMBEDDER_MODEL`, `CORTEX_MEMORY_EMBEDDER_KEY_ENV` | the external embedder, and the name of the variable holding its key |
+| `CORTEX_MEMORY_MODELS` | a folder of models, for a machine with no network |
+| `CORTEX_MEMORY_QDRANT_URL`, `CORTEX_MEMORY_QDRANT_KEY_ENV` | a qdrant server behind the service, and the name of the variable holding its key |
+
+Each has a flag of the same name, but for the tokens and keys: a flag would show them in the process list and the shell's history. A token is read from its variable, or from a file its `_FILE` variable names.
+
+**The service** is the only process that opens the store. It speaks two things over HTTP:
+
+- **MCP**, streamable HTTP at `/mcp`, the tools an agent sees. Nothing an agent sees writes:
+  - `search(query, project, limit = 8, layer = [], service = null)` — `limit` at most 50; `layer` a list of §3.4's layers; `service` an alias, or `""` for chunks of no service. It returns the hits, each with `text`, `path`, `heading`, `layer`, `service`, `spec_version`, `score` and `dense_score`.
+  - `status(project = null)` — the version, the API version, the model, and per project its points per layer and its last indexing.
+- **An indexing API**, JSON at `/v1/`: list a project's sources with their hashes, upsert chunks as text, delete a source. `cortex-memory index` pushes only what changed. Agents never see it.
+
+**Its life, locally.** Every command but `serve` — `index`, `search`, `status`, `mcp` — joins the local service through `service.json`, and starts it, detached, when none answers. `cortex-memory mcp` is a relay: stdio on one side, the service on the other, so an IDE holding it open never holds the store. A `service.json` whose process is gone, or whose service does not answer `status` with the token and the instance id it records, is stale: it is removed, and a service started. The service stops after 30 minutes without a request; the next command starts it again. #431's `cortex mcp` reuses this lifecycle as it is.
+
+**The project, per call.** One local service serves every project of the machine. `cortex-memory mcp` resolves the project from the directory the IDE starts it in (§3.4) and sends it with every call; a caller of `/mcp` names it. A local service re-reads, before a search, what changed in that project's tree since the last one — files modified, added, removed — at most once every 30 seconds. A server cannot see a developer's files: what it holds is what was pushed.
+
+**Access, locally.** It binds `127.0.0.1` on a free port. Every request — `/mcp` and `/v1/` — carries the bearer token of `service.json`, and one without it is refused. `service.json` is written mode 0600; on Windows, in the user's profile, whose access list admits that user alone. A request whose `Host` is not the loopback address and port, or which carries an `Origin` header, is refused: a web page cannot reach the service through the browser.
+
+**Access, as a server** — the image. It refuses to listen beyond the loopback without two tokens: `CORTEX_MEMORY_TOKEN`, which opens `/mcp`, and `CORTEX_MEMORY_INDEX_TOKEN`, which opens `/v1/` too. A developer's IDE holds the first; whoever indexes the ref — CI on the default branch, or a person — the second. One server serves one team, and every holder of the read token reads every project on it; who sees which memory — private, team — is #39's and #430's. TLS is a reverse proxy's: plain HTTP stays on a private network.
+
+**The image**, `ghcr.io/xod-labs/cortex-memory`, runs `serve` with its data on a `/data` volume and the default model inside:
+
+```bash
+docker run -v cortex-memory:/data --env-file memory.env -p 127.0.0.1:6390:6390 ghcr.io/xod-labs/cortex-memory:1.11.0
+```
+
+It speaks to an embedded store in its volume, or to a qdrant server of the team's (`CORTEX_MEMORY_QDRANT_URL`).
+
+### 3.9 The bench
+
+The bench is how every choice of this record is made, and how the next records are checked.
+
+- **A gold set**, `memory/bench/gold.jsonl`, drawn from this repository: at least 80 questions, in French and in English, each naming the sections that answer it (`path` and heading) and a reference answer of a few lines. Written by hand, reviewed like code; a question whose answer moves follows it.
+- **Retrieval**, deterministic: recall@5, recall@10 and MRR for a retriever, plus the time to index and to query, and the size on disk. Two baselines frame it: **today's**, what an agent finds by name — the stem match of the runtime, a lexical BM25 in the standard library — and **perfect retrieval**, recall 1 by construction, which the answers level uses.
+- **Answers**, optional (`--answers`), run by hand, never in CI: a model answers each question three ways — with no context, with the gold sections, with what the retriever returned — and is judged against the reference answers. These are MeMo's two bounds: the retriever's score is placed between them.
+- **Results** are a table in `docs/memory/bench.md`: the date, the commit, the models, each number measured. A release that changes the default model, the fusion or the chunk budget records a new line, and the reason.
+- CI runs the bench on the test embedder, to keep the harness working. The real models run by dispatch (`memory-bench`), on Linux.
+
+### 3.10 Distribution and versions
+
+- **Two distributions on PyPI**, both at the version of the Cortex release that builds them: `xodlabs-cortex-core` — its first real version; ADR-007's entry of 2026-11-20 ("from `0.1.0`") is amended with it — and `xodlabs-cortex-memory`, whose name a placeholder reserves first, the way #86 did. Both `pyproject.toml` carry the release's version, set by the release's last pull request with the changelog, and the release gate checks they match its heading.
+- **A pre-release** maps to PEP 440: `X.Y.Z-rc.N` is `X.Y.ZrcN`, `-beta.N` `bN`, `-alpha.N` `aN`. It goes to TestPyPI, and to the registry under its own tag only.
+- **Publication follows the release.** A new workflow runs when the maintainer publishes a release (ADR-009 §3.4), from its tag: it builds both wheels and the image (`linux/amd64`, `linux/arm64`), attests them like the other assets, and publishes them — PyPI by trusted publishing from the `pypi` environment, the image to the GitHub Container Registry with the release's tag and `X.Y`. Nothing is published for a release never published.
+- **A failed publication burns nothing.** The GitHub release is already whole; the workflow is run again on the same tag, and skips what PyPI or the registry already hold. Only a wheel published wrong would need a new version: PyPI never takes a version twice.
+- **The binary is untouched.** Its assets, its signature (ADR-015) and its size do not change. `cortex_core/__init__.py` does not import `cortex_core.vectors`, and a test holds that the CLI imports nothing of it.
+- **Compatibility**: the service answers `status` with its version and the version of its indexing API (`1`). #431 checks it.
+
+### 3.11 What does not change
+
+- `cortex`, its commands, its keys, the files it writes: none of them. A project that never runs `cortex-memory` sees no difference with 1.10.0.
+- The runtime (ADR-002) does not use the engine yet.
+- Nothing of the engine reaches git: no index, no model, no `service.json` in a project.
+
+## 4. Phases
+
+### Phase 1 — The bench
+
+The gold set; the harness, which measures any retriever given as `(query, k) → sources`; the two baselines, today's and perfect retrieval; the `--answers` level; `docs/memory/bench.md` with today's numbers. **Accepted when** the harness reports recall@5, recall@10 and MRR for both baselines on the gold set, run twice with the same numbers, and the answers level has been run once by hand with its results recorded.
+
+### Phase 2 — The interfaces
+
+`cortex_core.vectors`: the protocols, the dataclasses, the filter, `InMemoryVectorStore`; the test embedder; the contract suite; the chunker and the indexer of §3.4, over the reference store. **Accepted when** the reference store passes the contract suite, the core still imports the standard library only, an index of this repository rebuilt twice gives the same ids, and an unchanged file is not embedded again.
+
+### Phase 3 — qdrant and the embedders
+
+The qdrant backend in its three modes; fastembed, dense and sparse; the OpenAI-compatible embedder; the bench run on each candidate. **Accepted when** qdrant passes the contract suite embedded, in memory and against a server in CI, on Linux, macOS and Windows for the embedded mode; the default model and hybrid's verdict are chosen from recorded numbers; and the chosen setup beats today's baseline on recall@10.
+
+### Phase 4 — The component
+
+`cortex-memory` and its commands; the service, its lifecycle, its MCP tools, its indexing API and its tokens; the image; the publication workflow of both distributions and of the image; the version in both `pyproject.toml` and the gate's check; the docs — `memory/README.md`, `docs/memory/`. **Accepted when** `uvx --from xodlabs-cortex-memory cortex-memory`, installed from a test index, indexes and searches this repository; a second command, and an IDE declaring `cortex-memory mcp`, both go through the one service the first started; a local request without the token, with a foreign `Host` or with an `Origin` is refused; a stale `service.json` is replaced; the image refuses a request without a token and an index call with the read token, and serves each with the right one; a push from a dirty checkout, from another ref, or carrying the `developer` layer is refused; and a release candidate's publication reaches TestPyPI and the registry under its candidate tag, and a second run skips what is there.
+
+## 5. Consequences
+
+### Positive
+
+- **Agents can find by meaning** what they found by name, in the spec, the team's layers and the docs — useful on its own, before any memory exists.
+- **Every choice is a measurement.** The bench chooses the model and the fusion now, and checks the next records against the same gold set.
+- **Swappable.** A backend is a class that passes the contract suite; an embedder, a class with two methods.
+- **Nothing is lost by dropping an index**, and nothing secret is in one: it is rebuilt from files.
+- **The binary stays what it is**: one file, standard library, signed.
+
+### Negative
+
+- **A second thing to install.** A developer who wants the engine runs `uvx` or Docker. #431 hides it behind `cortex mcp`; 1.11.0 does not.
+- **Heavy dependencies**, in the component: onnxruntime's wheels, a model of up to 2.24 GB on first use, if the bench picks the largest. They trail new Python versions, so the component may lag the latest Python CI runs on.
+- **PyPI and a container registry become release targets**, with their own failure modes and a maintainer's approval on each publication.
+- **The bench's gold set is work to keep**: a question whose answer moves must be moved with it.
+
+### Neutral
+
+- The multi-provider record (#40) will absorb the external embedder.
+- qdrant's own features — snapshots, quantization, clusters — stay reachable on a server, outside the contract.
+
+## 6. Alternatives considered
+
+| Option | Why not |
+|---|---|
+| **The engine inside the binary** | Hundreds of megabytes of native code per platform, in a tool that must stay one small, signed file (ADR-008). Arbitrated on 2026-11-29. |
+| **A frozen binary for the component** | One more build matrix to sign and ship; `uvx`, `pipx` and Docker already isolate it. Arbitrated on 2026-11-29. |
+| **pgvector first** | Needs PostgreSQL on every developer's machine; qdrant runs embedded. pgvector stays a backend the contract welcomes. |
+| **Chroma first** | Embedded too, but no sparse vectors to fuse, and a server mode with less filtering. |
+| **sqlite-vec** | Needs loading a native extension into SQLite, which several Python builds forbid — macOS's system Python among them. |
+| **An API embedder by default** | Sends every indexed line to a third party, and needs a key before anything works. It stays an option. |
+| **Clients compute vectors for the server** | Two developers with two models would mix vectors in one collection. The service embeds. |
+| **One collection for every model** | Scores of two models do not compare. One collection per model. |
+| **Shipping without a bench** | The model and the fusion would be guesses, and #39 could not tell a better recall from a worse one. |
+
+## 7. Follow-ups (out of scope for this record)
+
+- **#431** — the entry: `cortex mcp` in the binary, the `memory.*` keys of the cascade, the registration in each tool, `cortex search` — reusing the local service's lifecycle of §3.8 as it is. 1.12.0.
+- **#39** — memories, their store, recall and token budgets, observation, consolidation, promotion to the spec. 1.13.0 and 1.15.0.
+- **#430** — the collective decision on shared memories. 1.14.0.
+- **#40** — the multi-provider abstraction, which absorbs the external embedder.
+- **Reranking** with a cross-encoder, measured by the bench when recall@10 is good and the order is not.
+
+## 8. References
+
+- [#38](https://github.com/xod-labs/cortex/issues/38) — this record's epic, and its arbitrations of 2026-11-29
+- [MeMo: Memory as a Model](https://arxiv.org/abs/2605.15156), arXiv 2605.15156 — the two bounds of §3.9
+- [qdrant](https://github.com/qdrant/qdrant) and [qdrant-client](https://github.com/qdrant/qdrant-client) — local mode, hybrid queries, tenant indexes
+- [fastembed](https://github.com/qdrant/fastembed) — ONNX embedders, dense and sparse
+- [ADR-003](ADR-003-persistence-state-layer.md), [ADR-007](ADR-007-cortex-core.md), [ADR-008](ADR-008-cortex-binary.md), [ADR-009](ADR-009-release-cycle.md)
+- [docs/process/adr-implementation.md §10](../process/adr-implementation.md#10-size-and-review-budget) — the size and the budget
