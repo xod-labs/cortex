@@ -67,6 +67,29 @@ class Point:
     payload: Mapping[str, Any]   # JSON values only
 
 @dataclass(frozen=True)
+class Query:
+    dense: tuple[float, ...]
+    sparse: SparseVector | None = None
+
+@dataclass(frozen=True)
+class Match:                     # field == value, or field in values
+    field: str
+    value: str | int | bool | None = None
+    any_of: tuple[str | int | bool, ...] = ()
+
+@dataclass(frozen=True)
+class Filter:                    # every match holds
+    must: tuple[Match, ...]
+
+@dataclass(frozen=True)
+class CollectionInfo:
+    name: str
+    model_id: str
+    dimension: int
+    sparse: bool
+    points: int
+
+@dataclass(frozen=True)
 class Hit:
     id: str
     score: float                 # higher is closer; fused when the query is hybrid
@@ -119,11 +142,11 @@ The `Embedder` is a provider abstraction. The multi-provider record (#40) will a
 | What | Where | Why |
 |---|---|---|
 | The spec, the team's layers, the docs | git | ADR-002, ADR-003: they define the agent |
-| The vector index | the engine's data folder, or the team server | derived, rebuildable, operational (ADR-003) |
+| The vector index | the data folder's `index/`, or the team server | derived, rebuildable, operational (ADR-003) |
 | The models | the data folder's `models/`, or baked in the image | downloaded once, never in a project |
 | The service's address and token | the data folder's `service.json`, mode 0600 | per machine, never committed |
 
-The data folder is `CORTEX_MEMORY_HOME`, by default `memory/` in Cortex's store (`~/.cortex/memory`, under `CORTEX_HOME` when set). `cortex prune` does not touch it.
+`index/` is reserved to the stores: a backend keeps its files in a folder of its name there, and nothing else writes in it. The data folder is `CORTEX_MEMORY_HOME`, by default `memory/` in Cortex's store (`~/.cortex/memory`, under `CORTEX_HOME` when set). `cortex prune` does not touch it.
 
 ### 3.4 What 1.11.0 indexes, and how
 
@@ -139,7 +162,7 @@ The data folder is `CORTEX_MEMORY_HOME`, by default `memory/` in Cortex's store 
 
 - **A client sends sections; the service chunks them.** A client splits a markdown file at its headings and sends each section with its heading path and its hash. The service, which alone knows the model that embeds — locally as on a server — splits each section with that embedder's `split`, to the model's window — 128 tokens for both `paraphrase-multilingual` models, 512 for `multilingual-e5-large` — with an overlap of an eighth of it, and puts the heading path in front of each chunk, so that it reads alone. A section of one chunk is the common case.
 - **The payload** of each chunk: `kind` (`document`), `source`, `ref` (the branch indexed, `""` locally), `layer` (`spec`, `team`, `service`, `developer`, `docs`), `service` (its alias, or `""`), `path` (relative to its source), `heading`, `chunk` (its ordinal in the section), `text` (the chunk's), `spec_version`, `hash` (SHA-256 of the section's text), `indexed_at`. `kind`, `source`, `ref`, `layer` and `service` are indexed fields where the store has `payload_index`; `source` is the tenant field on a server.
-- **A point's id** is a UUID v5 of `source`, `ref`, `path`, heading path, ordinal and `chunk`: the same section keeps its ids across runs and clones.
+- **A point's id** is a UUID v5 of `source`, `ref`, `path`, heading path, ordinal — the occurrence of that heading path in the file, from 0, so that two sections of one title differ — and `chunk`: the same section keeps its ids across runs and clones.
 - **Indexing is incremental.** A section whose `hash` did not change is neither sent nor embedded again; the points of a section or a file that is gone — from the working tree locally, from the ref's tree on a server — are deleted. A full rebuild is `cortex-memory index --rebuild`.
 - **A server holds committed text only.** Pushed to a server, the `developer` layer is never sent: a developer's own `project-overview.md` and `project-context.md` stay on their machine, as memories stay private until #39 and #430 say otherwise. The server holds one ref per source — `CORTEX_MEMORY_REF`, by default its remote's default branch — and `index` pushes a source only from a clean checkout of that ref, and skips the others with a line saying why. A local source is never pushed. Two developers who push the same commit push the same ids and hashes: they converge, and neither deletes what the other holds.
 - **A collection** is named `cortex_documents__<model slug>`, records its `model_id` and dimension, and holds one model's vectors. Changing the model creates a new collection, which the service fills by chunking again the sections it is sent: locally from the files, on a server from the next push of each source; the old one is listed by `cortex-memory status` and dropped by `cortex-memory index --drop-stale`.
@@ -150,13 +173,13 @@ The backend wraps `qdrant-client`, in three modes:
 
 | Mode | Opened with | For |
 |---|---|---|
-| embedded | `path=<data folder>/qdrant` | one developer's machine, no server |
+| embedded | `path=<data folder>/index/qdrant` | one developer's machine, no server |
 | server | `url=`, and an API key from the environment | the team server, the image (§3.8) |
 | in memory | `:memory:` | tests |
 
 - **Embedded mode holds a lock on its folder**: one process at a time. Only the service opens it (§3.8); every other command is its client. #431 builds on that to let several IDEs share one service.
 - **Hybrid** is two named vectors per point, `dense` (cosine) and `sparse` (with qdrant's IDF modifier), queried with a prefetch of each and reciprocal-rank fusion. Embedded mode fuses too, filters included — checked with `qdrant-client` 1.20.0 on 2026-11-29 — so the three modes run one code path; the backend requires that version or later.
-- **Payload indexes** on the fields of §3.4, `source` as a tenant index on a server. Embedded mode ignores them; that is a no-op, not an error.
+- **Payload indexes** on the fields of §3.4, `source` as a tenant index on a server. Embedded mode has no use for them, and qdrant warns when one is asked of it: the backend creates none there.
 - **Scale.** Embedded mode searches by brute force, and qdrant warns past 20,000 points. A project's spec and docs are a few thousand chunks; a team's memories may grow past it — the server is the answer, and `cortex-memory status` says when a collection nears the mark.
 - Snapshots, quantization and the rest stay with qdrant: reachable on the server with its own tools, never part of the contract.
 
@@ -178,7 +201,7 @@ The backend wraps `qdrant-client`, in three modes:
 
 ### 3.8 The component — `cortex-memory`
 
-A directory of the repository, `memory/`, built as the distribution `xodlabs-cortex-memory`, importing `cortex_memory`, Python 3.11 or later. It depends on `xodlabs-cortex-core`, `qdrant-client` 1.20.0 or later, `fastembed`, and the MCP SDK (`mcp`). Its command:
+A directory of the repository, `memory/`, built as the distribution `xodlabs-cortex-memory`, importing `cortex_memory`, Python 3.11 or later. It depends on `xodlabs-cortex-core`, `qdrant-client` 1.20.0 or later, `fastembed`, and the MCP SDK (`mcp` 2.3 or later, below 3), whose streamable HTTP transport checks `Host` and `Origin`. Its command:
 
 | Command | Does |
 |---|---|
@@ -207,7 +230,7 @@ Run without a tool: `uvx --from xodlabs-cortex-memory cortex-memory …`, or `pi
 
 Each has a flag of the same name, but for the tokens and keys: a flag would show them in the process list and the shell's history. A token is read from its variable, or from a file its `_FILE` variable names.
 
-**The service** is the only process that opens the store. It speaks two things over HTTP:
+**The service** is the only process that opens the store, for two reasons: embedded qdrant admits one process on its folder (§3.5), and a model takes seconds to load, which a service pays once rather than every command. It speaks two things over HTTP:
 
 - **MCP**, streamable HTTP at `/mcp`, the tools an agent sees. Nothing an agent sees writes:
   - `search(query, sources, limit = 8, layer = [], service = null)` — `sources` the identities to search in (§3.4); `limit` at most 50; `layer` a list of §3.4's layers; `service` an alias, or `""` for chunks of no service. It returns the hits, each with `text`, `source`, `path`, `heading`, `layer`, `service`, `spec_version`, `score`, `dense_score` and `sparse_rank`.
@@ -310,6 +333,7 @@ The qdrant backend in its three modes; fastembed, dense and sparse; the OpenAI-c
 |---|---|
 | **The engine inside the binary** | Hundreds of megabytes of native code per platform, in a tool that must stay one small, signed file (ADR-008). Arbitrated on 2026-11-29. |
 | **A frozen binary for the component** | One more build matrix to sign and ship; `uvx`, `pipx` and Docker already isolate it. Arbitrated on 2026-11-29. |
+| **Every command opens the store itself** | The second command fails on qdrant's lock while the first runs — an IDE's session holds it for hours — and each pays the model's loading. The service exists for both. |
 | **pgvector first** | Needs PostgreSQL on every developer's machine; qdrant runs embedded. pgvector stays a backend the contract welcomes. |
 | **Chroma first** | Embedded too, but no sparse vectors to fuse, and a server mode with less filtering. |
 | **sqlite-vec** | Needs loading a native extension into SQLite, which several Python builds forbid — macOS's system Python among them. |
