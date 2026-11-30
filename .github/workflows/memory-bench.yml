@@ -1,0 +1,53 @@
+name: memory-bench
+
+# The memory bench on the real models (ADR-016 §3.9): every setup — each model at its windows,
+# dense alone and with each sparse encoder — against BM25 on the gold set, and each model's window
+# contract. Run by hand: it downloads the models, gigabytes, and takes long. The numbers land as an
+# artifact; a person records them in docs/memory/bench.md.
+on:
+  workflow_dispatch:
+    inputs:
+      only:
+        description: Setups to run, space-separated (empty runs them all)
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    name: memory bench
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    env:
+      CORTEX_MEMORY_MODELS: ${{ github.workspace }}/.models
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .models
+          key: memory-models-fastembed-0.9.1
+      - name: Install the engine's dependencies
+        run: python -m pip install --disable-pip-version-check "qdrant-client==1.20.0" "fastembed==0.9.1"
+      - name: Each model's window holds every chunk
+        working-directory: memory
+        env:
+          CORTEX_MEMORY_TEST_MODELS: "1"
+        run: python -m unittest tests.test_embedders -v
+      - name: Run every setup
+        working-directory: memory
+        env:
+          ONLY: ${{ inputs.only }}
+        run: |
+          # shellcheck disable=SC2086 # the setups are words, on purpose
+          python -m cortex_memory.bench models --json "$RUNNER_TEMP/bench.json" ${ONLY:+--only $ONLY}
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: memory-bench
+          path: ${{ runner.temp }}/bench.json
