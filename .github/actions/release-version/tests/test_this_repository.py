@@ -53,7 +53,8 @@ class PushTests(unittest.TestCase):
 class ThisRepositoryTests(unittest.TestCase):
     def test_no_workflow_starts_on_a_tag(self):
         # A tag pushed by hand is a push of a tag, or a `create`. A publication is not: the guard
-        # starts on `release: published`, and only it.
+        # starts on `release: published`, and the memory engine's publication, which waits for the
+        # guard's run (ADR-016 §3.10).
         for path in sorted(WORKFLOWS.glob("*.yml")):
             block = triggers(path.read_text(encoding="utf-8"))
             with self.subTest(workflow=path.name):
@@ -61,7 +62,7 @@ class ThisRepositoryTests(unittest.TestCase):
                 self.assertNotRegex(block, r"(?m)^  create:")
                 release = event_block(block, "release")
                 if release is not None:
-                    self.assertEqual(path.name, "release-guard.yml")
+                    self.assertIn(path.name, ("release-guard.yml", "memory-publish.yml"))
                     self.assertIn("types: [published]", release)
                 self.assertFalse(push_without_branches(path.read_text(encoding="utf-8")))
 

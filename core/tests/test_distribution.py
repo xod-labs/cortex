@@ -49,17 +49,19 @@ class DistributionNameTests(unittest.TestCase):
                     dependents.append(path.parent.name)
                     with self.subTest(package=path.parent.name):
                         self.assertEqual(name, RESERVED)
-        self.assertEqual(sorted(set(dependents)), ["cli", "runtime"])
+        self.assertEqual(sorted(set(dependents)), ["cli", "memory", "runtime"])
 
     def test_no_package_accepts_the_placeholder(self):
         # The name holds a placeholder, 0.0.0, that installs nothing: a requirement it satisfies
         # would install it in place of ../core, and the import would fail later.
         core = tomllib.loads((ROOT / "core" / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
-        for package in ("cli", "runtime"):
+        for package in ("cli", "memory", "runtime"):
             requirements = [r for r in dependencies(ROOT / package / "pyproject.toml") if requirement_name(r) == RESERVED]
             with self.subTest(package=package):
                 self.assertEqual(len(requirements), 1)
-                bound = re.fullmatch(rf"{re.escape(RESERVED)}\s*>=\s*([0-9]+(?:\.[0-9]+)*)", requirements[0].strip())
+                # An upper bound may follow: the component pins the core's minor (ADR-016 §3.10).
+                bound = re.fullmatch(rf"{re.escape(RESERVED)}\s*>=\s*([0-9]+(?:\.[0-9]+)*)(?:\s*,\s*<\s*[0-9.]+)?",
+                                     requirements[0].strip())
                 self.assertIsNotNone(bound, f"{requirements[0]!r} has no lower bound alone")
                 self.assertGreater(version(bound.group(1)), version("0.0.0"))
                 self.assertLessEqual(version(bound.group(1)), version(core))

@@ -44,7 +44,9 @@ jobs:
             project-overview.md
             project-context.md
             .github/actions/changes/**
+            .github/actions/distributions/**
             .github/workflows/memory-tests.yml
+            .github/workflows/memory-publish.yml
 
   test:
     needs: changes
@@ -117,13 +119,83 @@ jobs:
           CORTEX_MEMORY_TEST_QDRANT_URL: ${{ matrix.server && 'http://localhost:6333' || '' }}
         run: python -m unittest tests.contract.test_vector_store -v
 
+  # The component (phase 4): the local service's life and access, the server's pushes, a 2.B
+  # workspace — against qdrant embedded, with the test embedder: no model is downloaded.
+  service:
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
+    name: service (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { label: "Ubuntu", os: ubuntu-latest }
+          - { label: "macOS", os: macos-latest }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install the service's dependencies
+        run: python -m pip install --disable-pip-version-check "qdrant-client==1.20.0" "mcp==2.3.0" "uvicorn==0.55.0" "starlette==1.10.0"
+      - name: Run the service's suite
+        working-directory: memory
+        env:
+          PYTHONPATH: tests
+        run: python -m unittest tests.test_service tests.test_server tests.test_project -v
+
+  # Both wheels built and installed from the files alone, every other dependency from PyPI — what a
+  # candidate's `uvx --find-links` does —, then the command run: an index and a search of this
+  # repository, through the service the first command starts.
+  wheels:
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
+    name: wheels
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Build both wheels, install them in a fresh environment
+        run: |
+          python -m pip install --disable-pip-version-check build==1.6.1
+          python -m build --wheel --outdir dist core
+          python -m build --wheel --outdir dist memory
+          python -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --disable-pip-version-check --find-links dist xodlabs-cortex-memory
+      - name: Index and search this repository
+        env:
+          CORTEX_MEMORY_HOME: ${{ runner.temp }}/memory-home
+          CORTEX_MEMORY_TESTING: "1"
+          CORTEX_MEMORY_EMBEDDER: testing
+        run: |
+          cli="$RUNNER_TEMP/venv/bin/cortex-memory"
+          "$cli" --version
+          "$cli" index
+          "$cli" search "who pins the version" --limit 3
+          "$cli" status
+          kill "$(python -c 'import json, os; print(json.load(open(os.environ["CORTEX_MEMORY_HOME"] + "/service.json"))["pid"])')"
+
+  # The image (§3.8): built without its model, its tokens checked; nothing is pushed.
+  image:
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
+    name: image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build the image and check its access
+        run: bash memory/tests/image.sh
+
   # The one check the ruleset requires of this workflow, by a name no matrix changes: it passes
   # when each job it needs passed or was skipped, and fails on any other result — `abandoned` too,
   # which GitHub gives a job no runner took (ADR-009 §3.10, #236).
   summary:
     name: memory tests
     if: always()
-    needs: [changes, test, qdrant]
+    needs: [changes, test, qdrant, service, wheels, image]
     runs-on: ubuntu-latest
     steps:
       - name: Every job passed, or was skipped

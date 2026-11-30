@@ -1,0 +1,11 @@
+# The image's build reads core/ and memory/ alone.
+*
+!core/cortex_core/**
+!core/pyproject.toml
+!core/README.md
+!memory/cortex_memory/**
+!memory/pyproject.toml
+!memory/README.md
+!memory/image.lock
+**/__pycache__
+**/*.py[cod]

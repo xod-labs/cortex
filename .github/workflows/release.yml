@@ -63,6 +63,20 @@ jobs:
           path: ${{ steps.version.outputs.body-file }}
           if-no-files-found: error
 
+  # Each Python distribution's version (ADR-016 §3.10), checked against the previous release of the
+  # line as the gate checks a pull request: on a candidate's release/** branch, files changed under
+  # a version PyPI already holds fail the candidate, before they reach the release.
+  distributions:
+    name: distributions
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0               # the previous release's tag
+          persist-credentials: false   # nothing here pushes: the token stays out of .git/config
+      - name: The distributions' versions
+        run: python3 .github/actions/distributions/distributions.py check --base "$GITHUB_SHA" --head "$GITHUB_SHA"
+
   build:
     needs: version
     uses: ./.github/workflows/binary.yml
@@ -71,7 +85,7 @@ jobs:
 
   draft:
     name: draft
-    needs: [version, build]
+    needs: [version, build, distributions]
     runs-on: ubuntu-latest
     # The release key, RELEASE_SIGNING_KEY, is this environment's secret: open to main, the lines'
     # branches and release/** only — where a release or a pre-release is cut (ADR-015 §3.1).
