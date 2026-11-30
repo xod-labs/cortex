@@ -1,0 +1,9 @@
+# What the image installs beside the core and the component, pinned with their hashes in
+# image.lock: `pip-compile --generate-hashes --strip-extras image.in -o image.lock` (pip-tools).
+# A tag pushed once holds what it was built with (ADR-016 §3.8, §3.10).
+qdrant-client==1.20.0
+fastembed==0.9.1
+mcp==2.3.0
+uvicorn==0.55.0
+starlette==1.10.0
+anyio==4.16.0
