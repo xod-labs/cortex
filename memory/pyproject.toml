@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "xodlabs-cortex-memory"
+# Its own version, by semver, moved by the pull request that changes it (ADR-016 §3.10): the
+# release gate refuses a change to this distribution's files under a version PyPI already holds.
+version = "0.1.0"
+description = "The memory engine of Cortex: a vector store, embedders, and the service an agent searches by meaning (ADR-016)."
+requires-python = ">=3.11"
+readme = "README.md"
+license = "Apache-2.0"
+dependencies = [
+    # Below 1.0.0 a minor marks a break: the core's minor is pinned.
+    "xodlabs-cortex-core>=0.1,<0.2",
+    "qdrant-client>=1.20.0",
+    "fastembed>=0.9.1",
+    "mcp>=2.3,<3",
+    "uvicorn>=0.30",
+    "starlette>=0.40",
+    "anyio>=4",
+]
+
+[project.urls]
+Homepage = "https://github.com/xod-labs/cortex"
+Documentation = "https://github.com/xod-labs/cortex/tree/main/docs/memory"
+
+[project.scripts]
+cortex-memory = "cortex_memory.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["cortex_memory*"]
