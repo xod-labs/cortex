@@ -1,0 +1,213 @@
+name: memory publish
+
+# The memory engine's distributions and image (ADR-016 §3.10), published once a release is, and
+# once its guard passed: nothing is published for a release the guard reports, nor for one never
+# published. It runs as the tag's commit has it, the `release` event's commit being the tag's.
+#
+# - A release publishes to PyPI each distribution whose version PyPI does not hold yet; one it
+#   holds is built again and compared by its RECORD — the paths and hashes inside —, and a version
+#   held with other contents fails the run. The image is pushed when the component's version or the
+#   core's moved, under `<component>-core<core>`, never twice, and the component's `X.Y` moves to it.
+# - A pre-release publishes to TestPyPI only, each moved distribution as a development release of
+#   its version numbered by this run — `0.2.0.dev41` —, a component whose core moves requiring that
+#   core exactly. The image is pushed under the candidate's tag alone.
+#
+# Wheels and image are attested, never attached to the release: it is immutable, and the guard
+# expects its seven assets. A failed run burns nothing: run it again; it skips what is there.
+#
+# Prerequisites a maintainer sets outside the repository (docs/memory/publishing.md): the names
+# reserved on PyPI and TestPyPI, a trusted publisher on each naming this file and the `pypi`
+# environment, that environment admitting the release tags, the image's package made public.
+on:
+  release:
+    types: [published]
+
+concurrency:
+  group: memory publish ${{ github.event.release.tag_name }}
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  # The guard's run on this tag (ADR-009 §3.5), waited for. A guard run cancelled — one started by
+  # hand took its place — is no success either: run this workflow again once a guard run passed.
+  guard:
+    name: guard
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+    steps:
+      - name: Wait for the release guard's run on the tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+          SHA: ${{ github.sha }}
+        run: |
+          for _ in $(seq 1 120); do
+            run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/release-guard.yml/runs?event=release&head_sha=$SHA&per_page=20" \
+              --jq '[.workflow_runs[] | select(.head_branch == env.TAG)] | sort_by(.created_at) | last | [.status, (.conclusion // "")] | @tsv')
+            status=${run%%$'\t'*}; conclusion=${run#*$'\t'}
+            if [ "$status" = "completed" ]; then
+              if [ "$conclusion" = "success" ]; then echo "The guard passed on $TAG."; exit 0; fi
+              echo "::error::The release guard's run on $TAG ended $conclusion: nothing is published. Run this workflow again once a guard run on the tag passed."
+              exit 1
+            fi
+            sleep 30
+          done
+          echo "::error::No release guard run on $TAG ended within an hour."
+          exit 1
+
+  build:
+    name: build
+    needs: guard
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      core-moved: ${{ steps.plan.outputs.core-moved }}
+      memory-moved: ${{ steps.plan.outputs.memory-moved }}
+      image-tag: ${{ steps.plan.outputs.image-tag }}
+      image-line: ${{ steps.plan.outputs.image-line }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+      - name: Plan
+        id: plan
+        env:
+          PRERELEASE: ${{ github.event.release.prerelease }}
+        run: |
+          if [ "$PRERELEASE" = "true" ]; then dev="--dev $GITHUB_RUN_NUMBER"; else dev=""; fi
+          python3 .github/actions/distributions/distributions.py plan $dev --output "$RUNNER_TEMP/plan.json"
+          python3 .github/actions/distributions/distributions.py set-versions "$RUNNER_TEMP/plan.json"
+          cp "$RUNNER_TEMP/plan.json" plan.json
+      # Reproducible: the tag's commit time, so that a wheel built again is compared by its RECORD.
+      - name: Build both wheels
+        run: |
+          export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          python3 -m pip install --disable-pip-version-check build==1.6.1
+          python3 -m build --wheel --outdir dist/core core
+          python3 -m build --wheel --outdir dist/memory memory
+          ls -l dist/*
+      - name: What PyPI holds already
+        env:
+          PRERELEASE: ${{ github.event.release.prerelease }}
+        run: |
+          index=https://pypi.org
+          [ "$PRERELEASE" = "true" ] && index=https://test.pypi.org
+          mkdir -p publish
+          for wheel in dist/core/*.whl dist/memory/*.whl; do
+            state=$(python3 .github/actions/distributions/distributions.py compare "$wheel" --index "$index")
+            echo "$(basename "$wheel"): $state"
+            [ "$state" = "absent" ] && cp "$wheel" publish/
+          done
+          ls -l publish
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: wheels
+          path: |
+            publish/
+            plan.json
+          include-hidden-files: false
+
+  publish:
+    name: publish
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+    permissions:
+      id-token: write        # trusted publishing, and the attestations
+      attestations: write
+      contents: read
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: wheels
+      - name: Anything to publish
+        id: any
+        run: |
+          count=$(find publish -name '*.whl' | wc -l)
+          echo "count=$count" >> "$GITHUB_OUTPUT"
+          echo "$count wheels to publish"
+      - if: steps.any.outputs.count != '0'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: publish/*.whl
+      - if: steps.any.outputs.count != '0' && !github.event.release.prerelease
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: publish/
+      - if: steps.any.outputs.count != '0' && github.event.release.prerelease
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: publish/
+          repository-url: https://test.pypi.org/legacy/
+
+  image:
+    name: image
+    needs: [build, publish]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    env:
+      IMAGE: ghcr.io/${{ github.repository_owner }}/cortex-memory
+      TAG: ${{ needs.build.outputs.image-tag }}
+      LINE: ${{ needs.build.outputs.image-line }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: wheels
+          path: ${{ runner.temp }}/wheels
+      - name: The plan's versions
+        run: python3 .github/actions/distributions/distributions.py set-versions "$RUNNER_TEMP/wheels/plan.json"
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Pushed already
+        id: exists
+        run: |
+          if docker manifest inspect "$IMAGE:$TAG" > /dev/null 2>&1; then
+            echo "pushed=true" >> "$GITHUB_OUTPUT"; echo "$IMAGE:$TAG is pushed already: never twice."
+          else
+            echo "pushed=false" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.exists.outputs.pushed == 'false'
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - if: steps.exists.outputs.pushed == 'false'
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - if: steps.exists.outputs.pushed == 'false'
+        id: tags
+        run: |
+          tags="$IMAGE:$TAG"
+          [ -n "$LINE" ] && tags="$tags,$IMAGE:$LINE"
+          echo "tags=$tags" >> "$GITHUB_OUTPUT"
+      - if: steps.exists.outputs.pushed == 'false'
+        id: push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: memory/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.tags.outputs.tags }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ needs.build.outputs.image-tag }}
+      - if: steps.exists.outputs.pushed == 'false'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true

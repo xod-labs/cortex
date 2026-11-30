@@ -3,7 +3,8 @@ description: >-
   The version a pull request into the default branch, or into a line's branch N.x, adds — or why
   it may not merge: exactly one new release note, its changelog section first and dated today
   (UTC), a version higher than every release of its line and taken by nothing, no draft waiting
-  (ADR-009 §3.2, §3.11).
+  (ADR-009 §3.2, §3.11) — and no Python distribution changed under a version PyPI already holds
+  (ADR-016 §3.10).
 
 inputs:
   base:
@@ -55,3 +56,12 @@ runs:
       run: >-
         python3 "$GITHUB_ACTION_PATH/gate.py" --base "$BASE" --head "$HEAD" --base-ref "$BASE_REF"
         --changelog "$CHANGELOG" --notes "$NOTES" --section "$SECTION"
+
+    # Each Python distribution has its own version (ADR-016 §3.10): one whose files changed since
+    # the previous release of the line, under a version PyPI already holds, may not merge.
+    - name: The distributions' versions
+      shell: bash
+      env:
+        BASE: ${{ inputs.base }}
+        HEAD: ${{ inputs.head }}
+      run: python3 "$GITHUB_ACTION_PATH/../distributions/distributions.py" check --base "$BASE" --head "$HEAD"
