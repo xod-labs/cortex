@@ -4,6 +4,7 @@
     run [--json FILE]   the three baselines, per bucket; FILE gets the numbers, timings apart
     size                each bucket's size, from BM25's numbers, by simulating the gate's tests
     answers             the answers level — by hand, with a model endpoint (answers.py)
+    models [--json F]   the real setups — models, windows, sparse encoders — against BM25 (sweep.py)
 
 The command `cortex-memory bench` takes this over in phase 4.
 """
@@ -13,6 +14,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import sys
 import time
 from pathlib import Path
@@ -139,6 +141,23 @@ def cmd_answers(root: Path) -> int:
     return 0
 
 
+def cmd_models(root: Path, json_out: Optional[Path], cache: Optional[str], only: Sequence[str]) -> int:
+    from . import sweep
+    sections, questions = _load(root)
+    base = baselines(root)
+    results = sweep.run(sections, questions, cache=cache, only=only, log=lambda m: print(m, flush=True))
+    groups = by_bucket(questions)
+    rep = sweep.report(results, base, questions)
+    print("| Setup | " + " | ".join(f"{b} r@10" for b in (*BUCKETS, "all")) + " | gate |")
+    print("|---|" + "---|" * (len(BUCKETS) + 2))
+    for name, row in rep["setups"].items():
+        cells = " | ".join(f"{row['summary'][b]['recall@10']:.3f}" for b in (*BUCKETS, "all"))
+        print(f"| {name} | {cells} | {'pass' if rep['gates'][name]['passes'] else 'fail'} |")
+    if json_out:
+        sweep.write_json(json_out, results)
+    return 0
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m cortex_memory.bench", description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="command", required=True)
@@ -147,6 +166,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     run.add_argument("--json", type=Path)
     sub.add_parser("size")
     sub.add_parser("answers")
+    models = sub.add_parser("models")
+    models.add_argument("--json", type=Path)
+    models.add_argument("--models", default=os.environ.get("CORTEX_MEMORY_MODELS"))
+    models.add_argument("--only", nargs="*", default=[])
     args = parser.parse_args(argv)
     if args.command == "check":
         return cmd_check(ROOT)
@@ -154,6 +177,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return cmd_run(ROOT, args.json)
     if args.command == "size":
         return cmd_size(ROOT)
+    if args.command == "models":
+        return cmd_models(ROOT, args.json, args.models, args.only)
     return cmd_answers(ROOT)
 
 
