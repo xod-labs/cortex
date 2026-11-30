@@ -66,7 +66,6 @@ class OpenAICompatibleTest(unittest.TestCase):
 
     def test_it_is_an_embedder_and_posts_to_v1_embeddings(self):
         embedder = self.make(window=256, batch=2)
-        self.assertIsInstance(embedder, Embedder)
         vectors = embedder.embed_documents(["a", "bb", "ccc"])
         self.assertEqual([v[0] for v in vectors], [1.0, 2.0, 3.0], "vectors come back in the inputs' order")
         self.assertEqual([path for path, _, _ in _Endpoint.seen], ["/v1/embeddings", "/v1/embeddings"])
@@ -74,6 +73,8 @@ class OpenAICompatibleTest(unittest.TestCase):
         self.assertEqual(embedder.dimension, 3)
         self.assertTrue(embedder.model_id.startswith("openai-compatible:127.0.0.1:"))
         self.assertTrue(embedder.model_id.endswith("/m@256"))
+        # Last: before Python 3.12, isinstance reads every member, `dimension` too, which asks.
+        self.assertIsInstance(embedder, Embedder)
 
     def test_four_characters_a_token_and_a_quarter_spare(self):
         embedder = self.make(window=128)
