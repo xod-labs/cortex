@@ -1,0 +1,111 @@
+name: models bench
+
+# The second bench of embedding models (ADR-016 §3.9): thirty models, one job each, through the
+# engine's own chunker, store and gold set. It never starts by itself: only the `bench:models`
+# label, put on a pull request from a branch of this repository, runs it. Taking the label off and
+# putting it back runs it again. A workflow started by hand would have to be on main first.
+on:
+  pull_request:
+    types: [labeled]
+  merge_group:          # every pull request workflow answers the queue (ADR-009 §3.10): no label there, no job
+
+permissions:
+  contents: read
+
+concurrency:
+  group: models-bench-${{ github.event.label.name == 'bench:models' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    name: models
+    if: >-
+      github.event.label.name == 'bench:models' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      models: ${{ steps.models.outputs.models }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - id: models
+        run: |
+          jq -c '"models=" + (map({model, slug: (.model | gsub("/"; "__")), requirements: (.requirements // "requirements.txt")}) | tojson)' -r \
+            .github/bench-models/models.json >> "$GITHUB_OUTPUT"
+
+  bench:
+    name: ${{ matrix.model }}
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 355            # GitHub stops a job at 360: the slices must be saved before
+    strategy:
+      fail-fast: false
+      max-parallel: 14              # the organization has 20 jobs at once: the other pull requests keep 6
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.models) }}
+    env:
+      MODEL: ${{ matrix.model }}
+      REQUIREMENTS: ${{ matrix.requirements }}
+      WORK: ${{ github.workspace }}/.bench
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}   # the corpus of this commit, not of a merge
+          persist-credentials: false
+      - name: Build the image
+        run: docker build --tag bench-models --build-arg "REQUIREMENTS=$REQUIREMENTS" .github/bench-models
+      # A run cut short left its slices: the next one takes them up.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .bench/out/slices
+          key: bench-${{ matrix.slug }}-${{ github.event.pull_request.head.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: bench-${{ matrix.slug }}-${{ github.event.pull_request.head.sha }}-
+      - name: Download the model
+        run: |
+          mkdir -p "$WORK/hf" "$WORK/out/slices"
+          docker run --rm --user "$(id -u):$(id -g)" --env HOME=/tmp --env HF_HOME=/hf \
+            --volume "$WORK/hf:/hf" --volume "$PWD/.github/bench-models:/bench:ro" \
+            bench-models python /bench/download.py "$MODEL"
+      # Some models bring their own code: it runs with no network, no privilege, the repository read-only.
+      - name: Run the bench
+        timeout-minutes: 330
+        run: |
+          docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
+            --user "$(id -u):$(id -g)" --env HOME=/tmp --env HF_HOME=/hf --env HF_MODULES_CACHE=/tmp/modules \
+            --env HF_HUB_OFFLINE=1 --env TRANSFORMERS_OFFLINE=1 --env PYTHONDONTWRITEBYTECODE=1 \
+            --volume "$PWD:/repo:ro" --volume "$WORK/hf:/hf" --volume "$WORK/out:/out" \
+            bench-models python -W ignore /repo/.github/bench-models/bench.py "$MODEL"
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: failure() || cancelled()
+        with:
+          path: .bench/out/slices
+          key: bench-${{ matrix.slug }}-${{ github.event.pull_request.head.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: bench-${{ matrix.slug }}
+          path: .bench/out/${{ matrix.slug }}.json
+          if-no-files-found: error
+          retention-days: 30
+
+  summary:
+    name: summary
+    needs: [plan, bench]
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: bench-*
+          path: results
+      - name: Every model in one table
+        run: |
+          mkdir -p results
+          python3 .github/bench-models/summary.py results | tee -a "$GITHUB_STEP_SUMMARY"
