@@ -7,6 +7,9 @@ release note under [`changelog/`](changelog/).
 
 ## [Unreleased]
 
+## [1.12.0] - 2026-12-31 — They Are Not Parallel _(Released)_
+[Full notes](changelog/1.12.0.md)
+
 ### Added
 - **A search no longer waits for an index** ([ADR-016 §9](docs/adr/ADR-016-memory-engine.md#9-amendments), [#431](https://github.com/xod-labs/cortex/issues/431)). `cortex-memory` waits 5 seconds at most for what it re-reads, then answers with the sources read whole, and `indexing` lists the others: how many chunks are done, and the time left. The index goes on in the background, in turns of about two seconds: an edit is found by the next search even while a large source is read, and a small source is ready before a large one.
 - **After a change of model, the previous one answers until the new one holds the source** ([ADR-016 §9](docs/adr/ADR-016-memory-engine.md#9-amendments)). `cortex-memory` moves source by source, and each hit names its `model`. On a server, a source moves at its next push, and `status` names those not pushed again. An external model never answers in place of another.
