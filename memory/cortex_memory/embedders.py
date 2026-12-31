@@ -276,7 +276,7 @@ class OpenAICompatibleEmbedder:
     ATTEMPTS = 4                          # of one request, when the endpoint is busy
     BUSY = (429, 502, 503, 504)
 
-    def __init__(self, url: str, model: str, *, window: int = 512, key_env: Optional[str] = None,
+    def __init__(self, url: str, model: str, *, window: int = 512, key: str = "", key_env: Optional[str] = None,
                  timeout: float = 60.0, batch: int = 64, query_prefix: str = "", document_prefix: str = ""):
         if window <= 0:
             raise EmbedderError(f"the external embedder's window is a positive number of tokens, not {window}")
@@ -294,7 +294,7 @@ class OpenAICompatibleEmbedder:
         self._endpoint = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, path, "", ""))
         self._model_name = model
         try:
-            self._key = header_secret(os.environ.get(key_env, ""), f"${key_env}") if key_env else ""
+            self._key = header_secret(os.environ.get(key_env, ""), f"${key_env}") if key_env else key
         except ValueError as error:
             raise EmbedderError(f"the external embedder's key: {error}") from None
         if key_env and not self._key:

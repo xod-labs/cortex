@@ -19,6 +19,7 @@ from collections import deque
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from functools import partial
 from typing import Callable, ContextManager, Deque, Dict, List, Optional, Sequence, Tuple
 
 from cortex_core.vectors import Filter, Match, Point, Query, VectorStoreError
@@ -99,6 +100,7 @@ class Indexer:
         self.embedder = embedder
         self.sparse = sparse if sparse is not None and "hybrid" in store.capabilities else None
         self.collection = collection_name(embedder.model_id)
+        self.cut = getattr(embedder, "cut", partial(chunk_section, embedder))      # in the model's process, if any
         self.together = getattr(store, "together", nullcontext)      # one hold of a store that locks each call
         self.pace: Optional[float] = None                            # the last batch's seconds a chunk
 
@@ -163,7 +165,7 @@ class Indexer:
             report.updated += 1
         else:
             report.added += 1
-        return section, chunk_section(self.embedder, section.heading, section.text), found[1] if found else []
+        return section, self.cut(section.heading, section.text), found[1] if found else []
 
     @staticmethod
     def _plan(source: Source, report: Report, todo, left, rebuild: bool = False) -> Plan:
@@ -229,7 +231,7 @@ class Indexer:
             points.append(Point(point_id(source.id, source.ref, section.path, section.heading,
                                          section.occurrence, chunk.index), vector, sparse_vector, payload))
         old = [pid for _, _, ids in batch for pid in ids]
-        with self.together():                                  # no search between the two finds neither
+        with self.together(self.collection):                                  # no search between the two finds neither
             if old:
                 self.store.delete(self.collection, ids=old)
             self.store.upsert(self.collection, points)

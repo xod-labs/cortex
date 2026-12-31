@@ -9,9 +9,9 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Dict, List
 
-from .client import ClientError, connect
+from .client import ClientError, connect, found_again, named
 from .engine import INDEXING
-from .settings import Settings
+from .settings import Settings, SettingsError
 
 
 def run(settings: Settings, cwd: Path) -> int:
@@ -23,21 +23,24 @@ def run(settings: Settings, cwd: Path) -> int:
     from .push import narrow, resolve, wire
 
     _, items = resolve(cwd, settings.sources)
+    named(settings)                          # a key that cannot be read is said now
     held = [connect(settings)]               # joins the service, or starts it, now: not at the first call
 
     def request(path: str, body: Dict[str, Any], timeout: float) -> Any:
+        body.update(named(settings))         # now: a key's file may hold another since
+        service = held[0] = found_again(settings, held[0], key="key" in body.get("model", {}))
         try:
-            return held[0].request("POST", path, body, timeout=timeout)
+            return service.request("POST", path, body, timeout=timeout)
         except ClientError as error:
             if error.status or settings.url:
                 raise
-        held[0] = connect(settings)          # the service stopped, idle or asked to: an IDE outlives it
-        return held[0].request("POST", path, body, timeout=timeout)
+        service = held[0] = connect(settings)                                      # it stopped just now
+        return service.request("POST", path, body, timeout=timeout)
 
     async def ask(path: str, body: Dict[str, Any], timeout: float) -> Any:
         try:
             return await anyio.to_thread.run_sync(lambda: request(path, body, timeout))
-        except ClientError as error:
+        except (ClientError, SettingsError) as error:
             raise ToolError(str(error)) from None
 
     def sources(layers=(), services=()) -> List[Dict[str, Any]]:

@@ -11,7 +11,7 @@ from unittest import mock
 import support  # noqa: F401 — the import path
 
 from cortex_memory import cli
-from cortex_memory.settings import DEFAULT_MODEL, SettingsError, load, model_settings
+from cortex_memory.settings import DEFAULT_MODEL, SettingsError, load, model_of, shared_settings
 
 
 class SettingsTest(unittest.TestCase):
@@ -53,21 +53,22 @@ class SettingsTest(unittest.TestCase):
                     self.assertNotIn("SECRET", message)
         self.assertEqual(load({"CORTEX_MEMORY_URL": "https://host:6390/"}).url, "https://host:6390")
 
-    def test_what_a_service_records_is_what_decides_its_vectors(self):
-        recorded = model_settings(load({}))
-        for name, value, same in (("CORTEX_MEMORY_EMBEDDER_TIMEOUT", "5", True), ("CORTEX_MEMORY_EMBEDDER_KEY_ENV", "K", True),
-                                  ("CORTEX_MEMORY_SPARSE", "off", False), ("CORTEX_MEMORY_EMBEDDER_WINDOW", "64", False)):
+    def test_what_a_service_records_is_what_its_models_share(self):
+        recorded = shared_settings(load({}))
+        for name, value, same in (("CORTEX_MEMORY_EMBEDDER_WINDOW", "64", True), ("CORTEX_MEMORY_SPARSE", "off", False),
+                                  ("CORTEX_MEMORY_QDRANT_URL", "http://q:6333", False)):
             with self.subTest(name=name):
-                self.assertEqual(model_settings(load({name: value})) == recorded, same)
-        external = {"CORTEX_MEMORY_EMBEDDER": "openai-compatible", "CORTEX_MEMORY_EMBEDDER_URL": "https://e",
-                    "CORTEX_MEMORY_EMBEDDER_MODEL": "m"}
-        for given in ({}, {"CORTEX_MEMORY_EMBEDDER_MODEL": DEFAULT_MODEL}, external):
-            with self.subTest(given=given):
-                self.assertEqual(model_settings(load({**given, "CORTEX_MEMORY_EMBEDDER_WINDOW": "512"})),
-                                 recorded if given is not external else model_settings(load(external)))
-        other = {"CORTEX_MEMORY_EMBEDDER_MODEL": "hotchpotch/bekko-embedding-v1-a8m"}
-        for given in (other, {"CORTEX_MEMORY_QDRANT_URL": "http://q:6333"}, external):
-            self.assertNotEqual(model_settings(load(given)), recorded)
+                self.assertEqual(shared_settings(load({name: value})) == recorded, same)
+
+    def test_a_default_given_by_its_name_is_the_default(self):
+        default, external = model_of(load({})), {
+            "CORTEX_MEMORY_EMBEDDER": "openai-compatible", "CORTEX_MEMORY_EMBEDDER_URL": "https://e", "CORTEX_MEMORY_EMBEDDER_MODEL": "m"}
+        window = {"CORTEX_MEMORY_EMBEDDER_WINDOW": "512"}
+        for given in (window, {"CORTEX_MEMORY_EMBEDDER_MODEL": DEFAULT_MODEL}, {"CORTEX_MEMORY_EMBEDDER_TIMEOUT": "5"}):
+            self.assertEqual(model_of(load(given)), default)
+        self.assertEqual(model_of(load({**external, **window})), model_of(load(external)))
+        for given in ({"CORTEX_MEMORY_EMBEDDER_MODEL": "hotchpotch/bekko-embedding-v1-a8m"}, external):
+            self.assertNotEqual(model_of(load(given)), default)
 
     def test_the_command_says_it_in_one_line(self):
         err = io.StringIO()

@@ -399,7 +399,7 @@ class WorkflowTest(unittest.TestCase):
 
     def test_the_model_is_loaded_by_the_machine_that_builds(self):
         dockerfile = (Path(__file__).resolve().parents[4] / "memory" / "Dockerfile").read_text(encoding="utf-8")
-        stage, = [s for s in dockerfile.split("\nFROM ") if "build_embedder(load())" in s]
+        stage, = [s for s in dockerfile.split("\nFROM ") if "build_embedder(model_of(settings), settings)" in s]
         self.assertTrue(stage.startswith("--platform=$BUILDPLATFORM "), stage.splitlines()[0])
 
     def test_the_image_s_base_is_named_by_its_digest(self):

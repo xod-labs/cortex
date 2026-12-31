@@ -5,6 +5,7 @@ commands, a stale record replaced, the relay, and every request without the toke
 import asyncio
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -184,21 +185,50 @@ if "serve" in sys.orig_argv:
 
     def test_a_command_s_flags_reach_the_service_it_starts(self):
         self.run_cli("--embedder-window", "64", "--sparse", "off", "index")
-        self.assertEqual(self.status()["model"], "test:hashed-trigrams-64-w64", "the window given as a flag")
+        data = self.status()
+        self.assertEqual((data["sparse"], [row["model"] for row in data["models"]]), ("off", ["test:hashed-trigrams-64-w64"]))
+        self.assertEqual(data["model"], "test:hashed-trigrams-64-w128", "a command without the flag names the default")
 
-    def test_another_model_is_announced_then_served_after_a_stop(self):
+    def test_what_the_models_share_is_announced_then_served_after_a_stop(self):
         first = self.ready()
-        other = self.run_cli("--embedder-window", "64", "status", "--json")
+        other = self.run_cli("--sparse", "off", "status", "--json")
         self.assertEqual(json.loads(other.stdout)["instance"], first["instance"], "never replaced unasked")
-        self.assertIn("CORTEX_MEMORY_EMBEDDER_WINDOW", other.stderr)
+        self.assertIn("CORTEX_MEMORY_SPARSE", other.stderr)
         self.assertIn("cortex-memory stop", other.stderr)
         self.assertEqual(self.run_cli("status").stderr, "", "the same settings: nothing to say")
+        self.assertNotIn("settings", self.record(), "a command of 1.11 compares all of them, and would ask for a stop")
         self.assertIn("stopped", self.run_cli("stop").stdout)
         self.assertIn("no local service", self.run_cli("stop").stdout)
-        after = self.run_cli("--embedder-window", "64", "index")
-        self.assertEqual(after.stderr, "")
-        served = json.loads(self.run_cli("--embedder-window", "64", "status", "--json").stdout)["model"]
-        self.assertEqual((first["model"], served), ("test:hashed-trigrams-64-w128", "test:hashed-trigrams-64-w64"))
+        self.assertEqual(self.run_cli("--sparse", "off", "status").stderr, "")
+        self.assertEqual((first["sparse"], self.status()["sparse"]), ("bm25-fr", "off"))
+
+    def test_two_projects_with_two_models_are_searched_in_turn_and_each_finds_what_it_finds_alone(self):
+        spec, base = self.home.parent / "shared", self.home.parent
+        write(spec, {"docs/rules.md": "# Reviews\n\nTwo people review a change.\n"})
+        write(base / "other", {"docs/other.md": "# Other\n\n" + "Another project answers with its own model. " * 12})
+        windows = {"project": "128", "other": "64"}
+
+        def ask(name, home=self.home):
+            done = subprocess.run(command("--embedder-window", windows[name], "search", "which project answers a review",
+                                          "--source", str(spec), "--json", "--limit", "20"), cwd=base / name,
+                                  env=dict(self.env, CORTEX_MEMORY_HOME=str(home)), capture_output=True, text=True, timeout=180)
+            self.assertEqual((done.returncode, done.stderr), (0, ""), "nothing asks for a stop")
+            answer = json.loads(done.stdout)
+            self.assertEqual(answer["indexing"], [])
+            self.assertEqual({hit["model"] for hit in answer["hits"]}, {f"test:hashed-trigrams-64-w{windows[name]}"})
+            return [(hit["path"], hit["text"], hit["score"]) for hit in answer["hits"]]
+        together = {name: [ask(name), None] for name in windows}
+        for name in windows:
+            together[name][1] = ask(name)
+        instance = self.record()["instance"]
+        for name, (first, second) in together.items():
+            alone = base / f"alone-{name}"
+            found = ask(name, alone)
+            stop(json.loads((alone / "service.json").read_text())["pid"])
+            self.assertTrue(any("Two people" in text for _, text, _ in found), "the source they share is there")
+            self.assertEqual((first, second), (found, found), name)
+        self.assertEqual(self.record()["instance"], instance)
+        self.assertEqual(len(self.status()["models"]), 2)
 
     def test_stop_signals_no_process_but_a_service_that_answers(self):
         self.home.mkdir(parents=True)
@@ -233,19 +263,26 @@ if "serve" in sys.orig_argv:
         self.assertNotEqual(self.status()["instance"], "stale")
 
     def test_the_service_stops_once_idle_never_while_it_works(self):
-        script = "import sys; from cortex_memory import service, settings; sys.exit(service.serve(settings.load(), idle=1.0))"
+        script = ("import sys; from cortex_memory import engine, service, settings; engine.REFRESH_WAIT = engine.REFRESH_LEAST = 0.2; "
+                  "sys.exit(service.serve(settings.load(), idle=2.0))")
         self.env["CORTEX_MEMORY_TESTING_DELAY"] = "4"
-        served = subprocess.Popen([sys.executable, "-c", script], env=self.env, stdout=subprocess.DEVNULL,
-                                  stderr=subprocess.DEVNULL)
-        self.addCleanup(lambda: served.poll() is None and served.kill())
-        record = wait_until(self.record)
         source = {"id": "s", "kind": "local", "root": str(self.project), "ref": "local:s"}
-        status, task = request(f"http://127.0.0.1:{record['port']}/v1/index", method="POST", token=record["token"],
-                               body={"project": str(self.project), "sources": [source]})
-        self.assertEqual(status, 202, task)
-        self.assertEqual(served.wait(timeout=60), 0)
-        self.assertIn(str(self.project), json.loads((self.home / "checkouts.json").read_text()), "stopped at work")
-        self.assertIsNone(self.record(), "a service that stops takes its record with it")
+        for path, status, body in (("index", 202, {"project": str(self.project), "sources": [source]}),
+                                   ("search", 200, {"query": "a question", "sources": [source]})):      # it answers, and reads on
+            with self.subTest(path=path):
+                served = subprocess.Popen([sys.executable, "-c", script], env=self.env, stdout=subprocess.DEVNULL,
+                                          stderr=subprocess.DEVNULL)
+                self.addCleanup(lambda served=served: served.poll() is None and served.kill())
+                record = wait_until(self.record)
+                base = f"http://127.0.0.1:{record['port']}/v1"
+                wait_until(lambda: request(f"{base}/status?brief=1", token=record["token"])[1]["model_state"] == "ready")
+                got, answer = request(f"{base}/{path}", method="POST", token=record["token"], body=body)
+                self.assertEqual(got, status, answer)
+                self.assertEqual(served.wait(timeout=60), 0)
+                (rows,) = json.loads((self.home / "whole.json").read_text(encoding="utf-8")).values()
+                self.assertEqual([row["id"] for row in rows], ["s"], "stopped at work")
+                self.assertIsNone(self.record(), "a service that stops takes its record with it")
+                shutil.rmtree(self.home)
 
     @unittest.skipIf(os.name == "nt", "the profile's access list stands for the mode on Windows")
     def test_the_record_is_the_owners_alone(self):
@@ -388,7 +425,10 @@ class RouteTest(unittest.TestCase):
         endpoint = next(r.endpoint for r in v1_routes(engine) if r.path == "/v1/drop-stale")
         for failure in (VectorStoreError("the store is away"), EmbedderError("the embedder is away")):
             engine.drop_stale.side_effect = failure
-            answer = asyncio.run(endpoint(Request({"type": "http", "method": "POST", "headers": []})))
+
+            async def body():
+                return {"type": "http.request", "body": b"{}"}
+            answer = asyncio.run(endpoint(Request({"type": "http", "method": "POST", "headers": []}, body)))
             self.assertEqual((answer.status_code, json.loads(answer.body)), (502, {"error": str(failure)}))
 
     def test_a_model_that_did_not_load_is_the_backend_s_failure(self):
@@ -402,8 +442,9 @@ class RouteTest(unittest.TestCase):
                 with mock.patch.object(module, "build_embedder", side_effect=EmbedderError("Connection refused")):
                     engine.load()
                     with self.assertRaisesRegex(EmbedderError, "failed to load.*Connection refused") as failed:
-                        engine.require()
-                self.assertEqual("`cortex-memory stop`" in str(failed.exception), not server)
+                        with engine.ready():
+                            pass
+                self.assertIn("ask again", str(failed.exception))
 
     def test_the_state_is_never_read_while_it_is_replaced(self):
         from cortex_memory.engine import Engine
@@ -433,7 +474,7 @@ class RouteTest(unittest.TestCase):
                 request = Request({"type": "http", "method": "GET", "headers": [], "query_string": b"brief=1"})
                 answers.append(json.loads(asyncio.run(endpoint(request)).body))
             asking = threading.Thread(target=ask, daemon=True)
-            with engine.store_lock:                                    # as an index does, for minutes
+            with engine.store.together(engine.default.collection):     # as an index does
                 asking.start()
                 asking.join(15)
                 self.assertFalse(asking.is_alive(), "the brief status waits for the store")

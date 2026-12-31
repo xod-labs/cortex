@@ -115,6 +115,9 @@ def wait_until(check, timeout: float = 60.0, step: float = 0.1):
 
 
 def alive(pid: int) -> bool:
+    if os.name == "nt":                               # there, signal 0 is a Ctrl+C, which most are not sent
+        from cortex_memory.client import _alive
+        return _alive(pid)
     try:
         os.kill(pid, 0)
     except OSError:

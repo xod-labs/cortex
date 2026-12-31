@@ -1,6 +1,7 @@
 """A search does not wait for an index (ADR-016 §9, 2026-12-29, phase 1): what answers while sources are read,
 in which order they are, and what an index cut short leaves. The store is the reference one, in memory."""
 
+import itertools
 import json
 import tempfile
 import threading
@@ -28,6 +29,12 @@ def guide(n: int, word: str = "guide") -> dict:
     return {"docs/guide.md": "\n".join(f"# Part {i}\n\nGATED {word} of part {i}.\n" for i in range(n))}
 
 
+def ticking():
+    """The engine's ``now``, each later than the one before: a machine's clock may step back."""
+    ticks = itertools.count()
+    return lambda *_: f"2026-01-01T00:00:00.{next(ticks):06d}+00:00"
+
+
 class Gated(HashEmbedder):
     """Embeds a batch that holds GATED once the test lets it: ``allow`` batches, or all when open."""
 
@@ -53,7 +60,7 @@ class EngineCase(unittest.TestCase):
         self.base = Path(folder.name)
         self.embedder = Gated()
         self.engine = self.started(self.embedder, "home")
-        patched = mock.patch.multiple(engine_module, REFRESH_WAIT=0.5, REFRESH_LEAST=0.5)
+        patched = mock.patch.multiple(engine_module, REFRESH_WAIT=0.5, REFRESH_LEAST=0.5, now=ticking())
         patched.start()
         self.addCleanup(patched.stop)
 
@@ -65,7 +72,8 @@ class EngineCase(unittest.TestCase):
                 mock.patch.object(engine_module, "build_embedder", return_value=(embedder, HashSparseEncoder())):
             engine.open()
             engine.load()
-            engine.require()
+            with engine.ready():
+                pass
         self.addCleanup(self.ended, engine)
         return engine
 
@@ -92,7 +100,7 @@ class EngineCase(unittest.TestCase):
 
     def again(self, source):
         """The next search reads the source again, as 30 seconds later."""
-        self.engine.refreshed.pop((source["id"], source["ref"]), None)
+        self.engine.refreshed.pop((source["id"], source["ref"], self.engine.default.collection), None)
 
 
 class SearchTest(EngineCase):
@@ -103,7 +111,8 @@ class SearchTest(EngineCase):
         texts, reading = self.search(rules, slow)
         self.assertLess(time.monotonic() - began, 5)
         self.assertEqual(sorted(texts), ["A merge is a release.", "Two people review a change."])
-        self.assertEqual(reading, {"slow": {"id": "slow", "ref": "local:slow", "role": "team", "alias": "", "answers": False,
+        self.assertEqual(reading, {"slow": {"id": "slow", "ref": "local:slow", "role": "team", "alias": "",
+                                            "model": self.engine.default.id, "answers": False,
                                             "done": 0, "total": 200, "seconds_left": None, "error": ""}})
         self.embedder.allowed.release()
         row = wait_until(lambda: next((r for r in self.engine.status()["indexing"] if r["done"]), None), step=0.01)
@@ -177,7 +186,8 @@ class SearchTest(EngineCase):
             write(self.base / "slow", {"docs/late.md": "# Late\n\nWritten since the read began.\n"})
             self.embedder.open.set()
             wait_until(lambda: not self.engine.working, step=0.001)
-            with mock.patch.object(engine_module, "REFRESH_WAIT", 10.0):              # a busy machine reads it late
+            with mock.patch.object(engine_module, "REFRESH_WAIT", 10.0), \
+                    mock.patch("time.time", return_value=time.time() - 3600):         # a busy machine, set an hour back
                 self.assertIn("Written since the read began.", self.search(slow)[0])
 
     def test_a_rebuild_answers_nothing_until_it_ends(self):
@@ -210,23 +220,22 @@ class SearchTest(EngineCase):
         rules, other = self.source("rules", RULES), self.source("other", RULES)
         self.index(rules, other)
         key = lambda source: (source["id"], source["ref"])      # noqa: E731
-        self.assertEqual(self.engine.whole(), {key(rules), key(other)})
+        self.assertEqual(self.engine.whole(self.engine.default.collection), {key(rules), key(other)})
         kept = self.started(HashEmbedder(), "home", store=self.engine.store._store)
-        self.assertEqual(kept.whole(), {key(rules), key(other)}, "the service started again")
+        self.assertEqual(kept.whole(kept.default.collection), {key(rules), key(other)}, "the service started again")
         self.engine.drop_source("other")
-        self.assertEqual(self.engine.whole(), {key(rules)})
+        self.assertEqual(self.engine.whole(self.engine.default.collection), {key(rules)})
         emptied = self.started(HashEmbedder(), "home")
-        self.assertEqual(emptied.whole(), set(), "index/ was removed by hand")
+        self.assertEqual(emptied.whole(emptied.default.collection), set(), "index/ was removed by hand")
 
     def test_a_search_that_waited_for_the_model_waits_less_for_the_reads(self):
-        rules, slow, loaded = self.source("rules", RULES), self.source("slow", guide(5)), self.engine.require
+        rules, slow, waited = self.source("rules", RULES), self.source("slow", guide(5)), self.engine._await
         self.index(rules)
 
-        def late(**kwargs):
-            if threading.current_thread() is threading.main_thread():
-                time.sleep(0.6)
-            return loaded(**kwargs)
-        with mock.patch.object(self.engine, "require", late):
+        def late(*args):
+            time.sleep(0.6)
+            return waited(*args)
+        with mock.patch.object(self.engine, "_await", late):
             with mock.patch.multiple(engine_module, REFRESH_WAIT=1.0, REFRESH_LEAST=0.1):
                 began = time.monotonic()
                 self.search(slow)
@@ -238,8 +247,11 @@ class SearchTest(EngineCase):
                 self.assertEqual(self.search(rules)[0], ["Three people review a change."])
 
     def test_a_model_that_loads_is_waited_for_a_while_then_named(self):
-        engine = Engine(self.engine.settings, server=False)
-        with mock.patch.object(engine_module, "MODEL_WAIT", 0.05), self.assertRaises(Loading) as caught:
+        engine, loaded = Engine(self.engine.settings, server=False), threading.Event()
+        engine.store = self.engine.store
+        self.addCleanup(loaded.set)
+        with mock.patch.multiple(engine_module, MODEL_WAIT=0.2, build_embedder=lambda *_: loaded.wait(20)), \
+                self.assertRaises(Loading) as caught:
             engine.search("x", [self.source("rules", RULES)])
         self.assertEqual(caught.exception.status, 503)
         self.assertIn("the model test:hashed-trigrams-64-w128 is still loading", str(caught.exception))

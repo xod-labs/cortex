@@ -3,9 +3,12 @@
 import io
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
+import warnings
 from contextlib import redirect_stderr, redirect_stdout
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -75,7 +78,7 @@ class JoinTest(ServerCase):
     def join(self, port, instance="x", *, locked=True, api=API_VERSION):
         self.record.write_text(json.dumps({"pid": os.getpid(), "port": port, "token": "t", "instance": instance,
                                            "api": api}))
-        with mock.patch.object(client_module, "PING_TIMEOUT", 0.3):
+        with mock.patch.object(client_module, "PING_TIMEOUT", 4 if os.name == "nt" else 0.3):   # Windows refuses in 2 s
             return client_module._join(self.settings, locked=locked)
 
     def test_a_service_slow_to_answer_keeps_its_record(self):
@@ -104,6 +107,34 @@ class JoinTest(ServerCase):
             self.assertIsNotNone(self.join(service.server_port, api=API_VERSION + 1))
             stopped.assert_not_called()
 
+    def test_a_service_joined_is_kept_while_it_answers_for_itself_whatever_its_version(self):
+        service = self.server(body=json.dumps({"instance": "x"}).encode())
+        client = self.join(service.server_port)
+        client.record["api"] = API_VERSION - 1                   # it was replaced by an earlier one, under a relay
+        with mock.patch.object(client_module, "connect", return_value="another") as connect:
+            self.assertIs(client_module.found_again(self.settings, client), client)
+            connect.assert_not_called()
+            client.record["instance"] = "y"                      # it is gone
+            self.assertEqual(client_module.found_again(self.settings, client), "another")
+            client.record["instance"] = "x"
+            service.slow.clear()
+            with mock.patch.object(client_module, "PING_TIMEOUT", 0.3):
+                self.assertIs(client_module.found_again(self.settings, client), client, "slow, it is still the one")
+                with self.assertRaises(ClientError):
+                    client_module.found_again(self.settings, client, key=True)
+                with mock.patch.object(client_module, "_alive", return_value=False):
+                    self.assertEqual(client_module.found_again(self.settings, client, key=True), "another")
+                self.record.unlink()                             # it stopped, and what has its port is silent
+                self.assertEqual(client_module.found_again(self.settings, client), "another")
+
+    @unittest.skipIf(os.name == "nt", "a process that ended leaves nothing on Windows")
+    def test_a_service_this_process_started_is_gone_once_it_ended(self):
+        child = subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE)
+        self.addCleanup(child.wait)
+        self.assertTrue(client_module._alive(child.pid))
+        child.stdin.close()
+        support.wait_until(lambda: not client_module._alive(child.pid))
+
     def test_the_service_is_given_no_folder_of_the_project_on_its_path(self):
         base = Path(self.record.parent).resolve()
         workspace, nested, plain, deps = (base / n for n in ("workspace", "workspace/api", "plain/sub", "deps"))
@@ -112,15 +143,17 @@ class JoinTest(ServerCase):
         alone = support.repository(base / "alone", {"docs/a.md": "# A"})
         (workspace / "cortex.toml").write_text('theme = "none"\n', encoding="utf-8")
         ours = [str(support.ROOT / "memory"), str(support.ROOT / "core")]
+        relative = os.path.relpath if support.ROOT.drive == base.drive else str      # none leads to another drive
         self.addCleanup(os.chdir, os.getcwd())
         for cwd, given in ((workspace, "."), (nested, ".."), (nested, str(workspace / "src")), (nested, str(nested)),
                            (plain, ".."), (plain, str(plain)), (alone / "docs", str(alone / "src"))):
             os.chdir(cwd)
-            path = os.pathsep.join([os.path.relpath(ours[0]), ours[1], given, str(deps)])
+            path = os.pathsep.join([relative(ours[0]), ours[1], given, str(deps)])
             with self.subTest(cwd=cwd.name, given=given), mock.patch.dict(os.environ, PYTHONPATH=path), \
                     mock.patch.object(client_module, "subprocess") as started:
                 client_module._spawn(self.settings)
                 self.assertEqual(started.Popen.call_args.kwargs["env"]["PYTHONPATH"].split(os.pathsep), [*ours, str(deps)])
+                self.assertTrue(started.Popen.call_args.kwargs["stdout"].closed, "the log is the service's alone")
 
     def test_only_the_lock_s_holder_removes_a_record(self):
         self.assertIsNone(self.join(support.free_port(), locked=False))
@@ -176,7 +209,9 @@ class CommandTest(ServerCase):
     def run_cli(self, *args, **environ):
         out, err = io.StringIO(), io.StringIO()
         with tempfile.TemporaryDirectory() as home, redirect_stdout(out), redirect_stderr(err), \
-                mock.patch.dict(os.environ, {"CORTEX_MEMORY_HOME": home, "CORTEX_HOME": home, **environ}):
+                mock.patch.dict(os.environ, {"CORTEX_MEMORY_HOME": home, "CORTEX_HOME": home, **environ}), \
+                warnings.catch_warnings():
+            warnings.simplefilter("ignore", ResourceWarning)       # of what an earlier test left to the collector
             return cli.main(list(args)), out.getvalue(), err.getvalue()
 
     def test_what_is_the_server_s_or_local_is_refused(self):
@@ -230,6 +265,30 @@ class CommandTest(ServerCase):
         self.assertEqual((code, err), (1, "cortex-memory: git cannot list the files of /x\n"))
 
 
+class OlderServerTest(ServerCase):
+    def test_status_shows_a_server_of_1_11(self):
+        row = {"id": "github.com/example/api", "ref": "main", "role": "", "alias": "", "cascade": 1, "docs": 2,
+               "commit": "c" * 40, "indexed_at": "2026-12-29T00:00:00+00:00", "skipped": {}}
+        server = self.server(body=json.dumps({
+            "version": "0.1.2", "api": 1, "instance": "x", "mode": "server", "model": "m", "model_state": "ready",
+            "sparse": "bm25-fr", "tasks": [], "collections": [{"name": "c", "model": "m", "points": 3, "current": True}],
+            "sources": [row], "warnings": [], "disk": {"index": 1000, "models": 1000}}).encode())
+        said = io.StringIO()
+        with mock.patch.dict(os.environ, {"CORTEX_MEMORY_URL": server.url, "CORTEX_MEMORY_TOKEN": "read"}), \
+                mock.patch.object(cli, "_sources", return_value=[]), redirect_stdout(said), redirect_stderr(said):
+            self.assertEqual(cli.main(["status"]), 0, said.getvalue())
+        self.assertIn("main: 1 cascade, 2 docs, at cccccccccccc, indexed 2026-12-29", said.getvalue())
+        self.assertNotIn("change of model", said.getvalue())
+
+
+class RetireTest(unittest.TestCase):
+    def test_an_older_service_is_waited_for_until_it_left_the_store(self):
+        with mock.patch.object(client_module, "stop", return_value=True), redirect_stderr(io.StringIO()), \
+                mock.patch.object(client_module, "_alive", side_effect=[True, True, False]) as alive:
+            client_module._retire(load({}), {"pid": 7, "version": "0.1.2"})
+        self.assertEqual(alive.call_count, 3)
+
+
 class StopTest(unittest.TestCase):
     def test_it_returns_once_the_service_left_and_says_when_it_does_not(self):
         record = {"pid": 4242, "instance": "one"}
@@ -251,31 +310,80 @@ class StopTest(unittest.TestCase):
 class RelayTest(unittest.TestCase):
     """What the relay does of a request that fails, its service and the SDK's server being the test's."""
 
-    def ask(self, url, *answers):
-        """The status tool's answer, and how many times the relay joined and asked."""
+    KEY = {"CORTEX_MEMORY_EMBEDDER": "openai-compatible", "CORTEX_MEMORY_EMBEDDER_URL": "https://e.example.test/v1",
+           "CORTEX_MEMORY_EMBEDDER_MODEL": "m"}
+
+    def relay(self, *joined, there=True, **settings):
+        """Its status tool, ``joined`` what each join gives it; ``there``, whether the first still answers for itself."""
         import asyncio
 
         from cortex_memory import relay
-        service, tools = mock.Mock(), {}
-        service.request.side_effect = answers
-        server = mock.Mock()
+        tools, server = {}, mock.Mock()
         server.tool.side_effect = lambda **_: lambda work: tools.setdefault(work.__name__, work)
-        with tempfile.TemporaryDirectory() as folder, mock.patch.object(relay, "connect", return_value=service) as joined, \
-                mock.patch("mcp.server.mcpserver.MCPServer", return_value=server):
-            relay.run(load({"CORTEX_MEMORY_HOME": folder, "CORTEX_MEMORY_URL": url}), Path(folder))
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.joins = mock.Mock(side_effect=joined)
+        for target, name, value in ((relay, "connect", self.joins), (client_module, "connect", self.joins),
+                                    (client_module, "_answers", mock.Mock(return_value=there or None)),
+                                    (client_module, "_alive", mock.Mock(return_value=True)),
+                                    (client_module, "_record", mock.Mock(return_value={"instance": "x"})),
+                                    (__import__("mcp.server.mcpserver").server.mcpserver, "MCPServer", mock.Mock(return_value=server))):
+            patched = mock.patch.object(target, name, value)
+            patched.start()
+            self.addCleanup(patched.stop)
+        relay.run(load({"CORTEX_MEMORY_HOME": folder.name, **settings}), Path(folder.name))
+
+        def ask():
             try:
-                said = asyncio.run(tools["status"]())
+                return asyncio.run(tools["status"]())
             except Exception as error:
-                said = str(error)
-        return said, joined.call_count, service.request.call_count
+                return str(error)
+        return ask
+
+    @staticmethod
+    def service(*answers):
+        return mock.Mock(record={"pid": 1, "instance": "x"}, **{"request.side_effect": answers})
 
     def test_it_joins_again_a_local_service_that_is_gone_and_asks_no_other_twice(self):
         gone, slow = ClientError(0, "no answer"), ClientError(client_module.TIMEOUT, "too slow")
-        self.assertEqual(self.ask("", gone, {"model": "m"}), ({"model": "m"}, 2, 2))
-        self.assertEqual(self.ask("", slow), ("too slow", 1, 1))
-        self.assertEqual(self.ask("", ClientError(400, "refused")), ("refused", 1, 1))
-        self.assertEqual(self.ask("https://memory.example", gone), ("no answer", 1, 1))
+        answers, url = {"model": "m"}, {"CORTEX_MEMORY_URL": "https://memory.example"}
+        for given, settings, said, joins, asked in (([gone, answers], {}, answers, 2, 2), ([slow], {}, "too slow", 1, 1),
+                                                    ([ClientError(400, "refused")], {}, "refused", 1, 1),
+                                                    ([gone], url, "no answer", 1, 1)):
+            with self.subTest(said=said, **settings):
+                service = self.service(*given)
+                self.assertEqual(self.relay(service, service, **settings)(), said)
+                self.assertEqual((self.joins.call_count, service.request.call_count), (joins, asked))
+        client_module._answers.assert_not_called()             # a server's address is its user's choice
 
+    def test_it_finds_its_service_again_before_each_call(self):
+        with mock.patch.dict(os.environ, {"OURS": "sk-SECRET"}):
+            for settings in ({}, {**self.KEY, "CORTEX_MEMORY_EMBEDDER_KEY_ENV": "OURS"}):
+                with self.subTest(**settings):
+                    first, found = self.service({}), self.service({"model": "m"}, {"model": "m"})
+                    self.assertEqual(self.relay(first, found, there=False, **settings)(), {"model": "m"})
+                    self.assertEqual((first.request.call_count, found.request.call_count), (0, 1))
+                    self.assertEqual(self.relay(first, ClientError(0, "it did not start"), there=False, **settings)(),
+                                     "it did not start")
+                    first.request.assert_not_called()
+                    ask = self.relay(first, **settings)
+                    client_module._answers.side_effect = ClientError(client_module.TIMEOUT, "too slow")
+                    self.assertEqual((ask() == "too slow", first.request.call_count), (True, 0) if settings else (False, 1),
+                                     "a slow one is given all but a key")
+
+    def test_a_key_that_changed_in_its_file_is_the_one_sent(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        key, service = Path(folder.name) / "key", self.service({}, {}, {})
+        key.write_text("sk-old", encoding="utf-8")
+        ask = self.relay(service, **self.KEY, CORTEX_MEMORY_EMBEDDER_KEY_FILE=str(key))
+        ask()
+        key.write_text("sk-new", encoding="utf-8")
+        ask()
+        self.assertEqual([call.args[2]["model"]["key"] for call in service.request.call_args_list], ["sk-old", "sk-new"])
+        key.unlink()
+        self.assertIn("cannot be read", ask())
+        self.assertEqual(service.request.call_count, 2)
 
 if __name__ == "__main__":
     unittest.main()

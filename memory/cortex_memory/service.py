@@ -31,7 +31,7 @@ from cortex_core.vectors import VectorStoreError
 from . import __version__
 from .embedders import EmbedderError
 from .engine import API_VERSION, INDEXING, Engine, Refused, write_json
-from .settings import Settings, model_settings
+from .settings import Settings, shared_settings
 from .sources import SourceError
 from .transport import loopback
 
@@ -170,18 +170,19 @@ def v1_routes(engine: Engine):
         if request.query_params.get("brief"):                 # here, not in a thread: searches may hold them all
             return _json(200, engine.brief())
         data = await body_of(request) if request.method == "POST" else {}
-        return _json(200, await anyio.to_thread.run_sync(lambda: engine.status(data.get("sources") or [])))
+        return _json(200, await anyio.to_thread.run_sync(
+            lambda: engine.status(data.get("sources") or [], model=data.get("model"))))
 
     async def search(request):
         data = await body_of(request)
         return _json(200, await anyio.to_thread.run_sync(lambda: engine.search(
             data.get("query", ""), data.get("sources") or [], limit=data.get("limit", 8),
-            classes=data.get("classes") or [])))
+            classes=data.get("classes") or [], model=data.get("model"))))
 
     async def index(request):
         data = await body_of(request)
         task = engine.index_local(str(data.get("project", "")), data.get("sources") or [],
-                                  docs=data.get("docs"), rebuild=bool(data.get("rebuild")))
+                                  docs=data.get("docs"), rebuild=bool(data.get("rebuild")), model=data.get("model"))
         return _json(202, task.view())
 
     async def sections(request):
@@ -201,7 +202,8 @@ def v1_routes(engine: Engine):
         return _json(200, await anyio.to_thread.run_sync(lambda: engine.drop_source(str(data.get("source", "")))))
 
     async def drop_stale(request):
-        return _json(200, await anyio.to_thread.run_sync(engine.drop_stale))
+        data = await body_of(request)
+        return _json(200, await anyio.to_thread.run_sync(lambda: engine.drop_stale(model=data.get("model"))))
 
     return [
         Route("/v1/status", handler(status), methods=["GET", "POST"]),
@@ -287,7 +289,7 @@ def serve(settings: Settings, *, host: str = "127.0.0.1", port: Optional[int] = 
     if not server_mode:
         write_json(record, {"pid": os.getpid(), "port": bound, "token": token, "instance": engine.instance,
                             "version": __version__, "api": API_VERSION,
-                            "settings": model_settings(settings)}, mode=0o600)
+                            "shared": shared_settings(settings)}, mode=0o600)
     engine.load()
 
     def watch():

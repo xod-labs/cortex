@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from typing import Any, Iterator, List, Optional, Tuple
 
 from .indexer import Report
+from .models import Model
 from .sources import Source
 
 REREAD, FIRST_READ = 0, 1             # whose batch passes first
@@ -94,6 +95,7 @@ class Turns:
 class Reading:
     """One source being read — for a search, an index or a push —, and how far it is."""
     source: Source
+    model: Model                          # the one it is read with
     task: Any = None                      # a push's, which shows the same progress
     done: int = 0                         # chunks written
     total: Optional[int] = None           # none until the source is compared with the store
@@ -103,8 +105,8 @@ class Reading:
     ended: threading.Event = field(default_factory=threading.Event)
 
     @property
-    def key(self) -> Tuple[str, str]:
-        return (self.source.id, self.source.ref)
+    def key(self) -> Tuple[str, str, str]:
+        return (self.source.id, self.source.ref, self.model.collection)
 
     def progress(self, done: int, total: int) -> None:
         if self.total is None:

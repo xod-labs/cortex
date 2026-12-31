@@ -2,7 +2,7 @@
 
 Parametrized over every backend: a new one is accepted when it passes this suite, nothing else.
 The reference store, and qdrant in its three modes — in memory and embedded when `qdrant-client`
-is installed, a server when `CORTEX_MEMORY_TEST_QDRANT_URL` names one.
+is installed, a server when `CORTEX_MEMORY_TEST_QDRANT_URL` names one. The folders of a service's index, one a collection.
 """
 
 import math
@@ -21,6 +21,7 @@ sys.path.insert(0, str(ROOT / "core"))
 from cortex_core.vectors import (RRF_K, Filter, InMemoryVectorStore, Match, Point, Query,  # noqa: E402
                                  SparseVector, VectorStore, VectorStoreError, cosine, list_depth)
 from cortex_memory.chunking import chunk_section                                         # noqa: E402
+from cortex_memory.folders import Folders                                                # noqa: E402
 from cortex_memory.testing import HashEmbedder, HashSparseEncoder                         # noqa: E402
 
 try:
@@ -37,6 +38,21 @@ def _embedded():
     return store
 
 
+def _folders():
+    folder = tempfile.mkdtemp(prefix="cortex-folders-")
+    store = Folders(Path(folder, "index"))
+    store._folder = folder
+    return store
+
+
+def _closed():
+    """The same, whose every store is closed between two calls."""
+    store = _folders()
+    call = store._call
+    store._call = lambda *args, **kwargs: (call(*args, **kwargs), store.rest(0.0))[0]
+    return store
+
+
 def _server():
     store = QdrantVectorStore(url=os.environ["CORTEX_MEMORY_TEST_QDRANT_URL"])
     for info in store.collections():
@@ -50,6 +66,7 @@ def _server():
 BACKENDS = [("in-memory", InMemoryVectorStore)]
 if QdrantVectorStore is not None:
     BACKENDS += [("qdrant-memory", lambda: QdrantVectorStore()), ("qdrant-embedded", _embedded)]
+    BACKENDS += [("folders", _folders), ("folders-closed", _closed)]
     if os.environ.get("CORTEX_MEMORY_TEST_QDRANT_URL"):
         BACKENDS.append(("qdrant-server", _server))
 # Each embedder with a tokenizer, for the window's contract.

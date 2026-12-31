@@ -63,7 +63,8 @@ class WorkspaceTest(unittest.TestCase):
         self.engine = Engine(settings, server=False)
         self.engine.open()
         self.engine.load()
-        self.engine.require()
+        with self.engine.ready():
+            pass
         return self.engine
 
     def index(self, root: Path, extra=(), docs=None):
@@ -152,8 +153,9 @@ class WorkspaceTest(unittest.TestCase):
         repository(self.base / "docs", {"docs/a.md": "# A\n\nThe docs.\n"})
         for name, ref in (("one", "main"), ("two", "next"), ("one", "next")):
             source = Source(name, "git", str(self.base / "docs"), ref)
-            self.engine.require().index(source, working_tree(source))
-            self.engine._record_whole(source)
+            with self.engine.ready() as indexer:
+                indexer.index(source, working_tree(source))
+            self.engine._record_whole(source, self.engine.default.collection)
         found = self.hits("the docs", [{"id": "one", "ref": "main"}, {"id": "two", "ref": "next"}], limit=50)
         self.assertEqual(sorted(hit["source"] for hit in found), ["one", "two"])
 
@@ -215,7 +217,7 @@ class WorkspaceTest(unittest.TestCase):
         self.assertNotIn("example.test/team/guide", named())
 
     def points(self):
-        return {p["source"] for _, p in self.engine.store.points(self.engine.collection)}
+        return {p["source"] for _, p in self.engine.store.points(self.engine.default.collection)}
 
     def test_drop_stale_keeps_a_project_searched_and_never_indexed(self):
         self.engine_for()
@@ -272,7 +274,8 @@ class WorkspaceTest(unittest.TestCase):
             time.sleep(0.05)
         self.assertEqual(task.state, "done", task.error)
         other = Source("example.test/other", "git", spec.as_posix(), "local:/another/machine")
-        self.engine.require().index(other, working_tree(source))
+        with self.engine.ready() as indexer:
+            indexer.index(other, working_tree(source))
         self.engine.store.ensure_collection("cortex_documents__other", model_id="other", dimension=4, sparse=False)
         shutil.rmtree(root)
         return other
@@ -284,7 +287,7 @@ class WorkspaceTest(unittest.TestCase):
         self.stale()
         self.assertEqual(len(self.engine.drop_stale()["checkouts"]), 1)
         self.assertEqual(self.points(), set())
-        self.assertEqual(self.collections(), {self.engine.collection})
+        self.assertEqual(self.collections(), {self.engine.default.collection})
         self.assertEqual(self.engine.drop_stale(), {"checkouts": [], "sources": [], "collections": []})
 
     def test_what_drop_stale_removed_is_read_again_when_searched(self):
@@ -331,7 +334,7 @@ class WorkspaceTest(unittest.TestCase):
         self.engine.settings = replace(self.engine.settings, qdrant_url="http://qdrant.example.test:6333")
         self.assertEqual(len(self.engine.drop_stale()["checkouts"]), 1)
         self.assertEqual(self.points(), {other.id, "cortex-spec@9.9.9"})
-        self.assertEqual(self.collections(), {self.engine.collection, "cortex_documents__other"})
+        self.assertEqual(self.collections(), {self.engine.default.collection, "cortex_documents__other"})
         self.assertIn("qdrant server", self.engine.status()["warnings"][0])
 
     @staticmethod

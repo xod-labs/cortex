@@ -27,8 +27,8 @@ from cortex_memory.chunking import chunk_section                          # noqa
 from cortex_memory import embedders as module                             # noqa: E402
 from cortex_memory.embedders import (MODELS, EmbedderError,               # noqa: E402
                                      OpenAICompatibleEmbedder)
-from cortex_memory.engine import build_embedder                           # noqa: E402
-from cortex_memory.settings import DEFAULT_MODEL, SettingsError, load     # noqa: E402
+from cortex_memory.worker import build                                    # noqa: E402
+from cortex_memory.settings import DEFAULT_MODEL, SettingsError, load, model_of     # noqa: E402
 from cortex_memory.transport import here                                  # noqa: E402
 
 
@@ -133,6 +133,7 @@ class OpenAICompatibleTest(unittest.TestCase):
     def setUp(self):
         _Endpoint.seen = []
         os.environ["CORTEX_TEST_EMBEDDER_KEY"] = "sk-test"
+        self.addCleanup(os.environ.pop, "CORTEX_TEST_EMBEDDER_KEY", None)
 
     def make(self, **kwargs):
         return OpenAICompatibleEmbedder(self.url, kwargs.pop("model", "m"), key_env="CORTEX_TEST_EMBEDDER_KEY", **kwargs)
@@ -226,11 +227,11 @@ class OpenAICompatibleTest(unittest.TestCase):
         self.assertEqual(module._wait("3600", 1), 60.0, "never longer than a minute")
 
     def test_the_settings_reach_it(self):
-        embedder, _ = build_embedder(load({
+        embedder, _ = build(model_of(load({
             "CORTEX_MEMORY_HOME": "/nowhere", "CORTEX_MEMORY_SPARSE": "off",
             "CORTEX_MEMORY_EMBEDDER": "openai-compatible", "CORTEX_MEMORY_EMBEDDER_URL": self.url,
             "CORTEX_MEMORY_EMBEDDER_MODEL": "m", "CORTEX_MEMORY_EMBEDDER_TIMEOUT": "5",
-            "CORTEX_MEMORY_EMBEDDER_QUERY_PREFIX": "query: ", "CORTEX_MEMORY_EMBEDDER_DOCUMENT_PREFIX": "passage: "}))
+            "CORTEX_MEMORY_EMBEDDER_QUERY_PREFIX": "query: ", "CORTEX_MEMORY_EMBEDDER_DOCUMENT_PREFIX": "passage: "})), "off", "/nowhere")
         embedder.embed_documents(["a"])
         embedder.embed_query("b")
         self.assertEqual([body["input"] for _, _, body in _Endpoint.seen], [["passage: a"], ["query: b"]])

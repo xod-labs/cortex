@@ -26,7 +26,7 @@ RUN mkdir -p /opt/models \
          python -m pip install --no-cache-dir --require-hashes --no-deps -r /tmp/image.lock \
          && python -m pip install --no-cache-dir --no-deps /tmp/wheels/*.whl \
          && CORTEX_MEMORY_HOME=/tmp/bake CORTEX_MEMORY_MODELS=/opt/models \
-            python -c "from cortex_memory.engine import build_embedder; from cortex_memory.settings import load; build_embedder(load())"; \
+            python -c "from cortex_memory.engine import build_embedder; from cortex_memory.settings import load, model_of; settings = load(); build_embedder(model_of(settings), settings)"; \
        fi
 
 FROM $PYTHON
