@@ -518,3 +518,24 @@ Three phases, with [#459](https://github.com/xod-labs/cortex/issues/459) and [#4
    - an index of 1.11 is served after the update with no text embedded again, and a copy killed midway loses nothing
    - an external model's key given by a call is in no file, no log and no answer
    - a model unused for 10 minutes gives back at least 80% of the memory that loading it added, on the three systems
+
+### 2026-12-30 — phase 1 of 1.12.0, as written
+
+The text above was silent on the points below.
+
+- **A chunk's payload says how many chunks its section has**, `chunks` (§3.4). An embedded store writes point by point: killed inside a section, it kept the section's hash with some of its chunks, and the next index took it for whole. A section that lacks some is now written again. What 1.11 wrote carries no count, and is trusted as before.
+- **Locally, `whole.json` records which sources were read whole**, by collection, beside `checkouts.json`. A drop or a rebuild takes a source off it, and so does an empty collection, as when `index/` was removed by hand. On a server, `state.json` says it already.
+- **The five seconds count from the request**, the model's loading included, with one second at least left to the re-reads: a service that starts answers a first search in time too.
+- **A checkout is dated by the start of its read**, no longer by its end: an edit made during a long one is found by the search that follows it.
+- **A source that cannot be read still refuses the search that names it** (2026-12-28), when it fails within the wait. A read that fails later is told by the `error` of its row.
+- **`index` reads its sources side by side**, in the turns of a search's, and never joins a read already running: it waits for it, then reads again, since a file may have changed meanwhile.
+- **Every request waits 30 seconds at most for the model**, a push's too; only what runs in the background waits longer.
+- **What a dropped model gives back, measured.** The default model loaded, a batch of 64 texts embedded, the model dropped, three times over, on GitHub's runners (`python -m cortex_memory.bench dropped`; by hand, the `memory-bench` workflow with `dropped`):
+
+  | System | Loading and embedding add | Kept once dropped | Kept once the allocator is asked for its free pages |
+  |---|---|---|---|
+  | Linux, x86-64 | 2.1 GB | 25% | 1% |
+  | macOS, arm64 | 1.8 to 2.0 GB | 33 to 39% | 17 to 24% |
+  | Windows, x86-64 | 1.7 GB | 1% | cannot be asked |
+
+  macOS passes the 20% set above, even when asked. In phase 3, each model therefore runs in a process of its own.

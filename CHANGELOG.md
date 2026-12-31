@@ -7,6 +7,14 @@ release note under [`changelog/`](changelog/).
 
 ## [Unreleased]
 
+### Added
+- **A search no longer waits for an index** ([ADR-016 §9](docs/adr/ADR-016-memory-engine.md#9-amendments), [#431](https://github.com/xod-labs/cortex/issues/431)). `cortex-memory` waits 5 seconds at most for what it re-reads, then answers with the sources read whole, and `indexing` lists the others: how many chunks are done, and the time left. The index goes on in the background, in turns of about two seconds: an edit is found by the next search even while a large source is read, and a small source is ready before a large one.
+
+### Changed
+- **A changed section keeps answering with its old text until the new one is written.** An index used to delete every changed section first. One cut short, even in the middle of a section, is put right by the next.
+- **After an update, a command replaces the older `cortex-memory` service that still runs.** An IDE's relay joins the new one at its next call.
+- **A model still loading after 30 seconds fails the search, and is named.** The first download takes minutes; `cortex-memory index` still waits for it.
+
 ## [1.11.2] - 2026-12-30 — Restoring Normality _(Released)_
 [Full notes](changelog/1.11.2.md)
 

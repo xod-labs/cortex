@@ -6,6 +6,7 @@ answers. Checking, starting and waiting happen under an exclusive lock that the 
 the service and the others join it. A ``service.json`` whose process is gone, or whose service does
 not answer ``status`` with its token and instance id, is stale: it is removed, and a service started.
 One whose service runs but is slow to answer is not: it holds the store, and none could replace it.
+A service of an older version, which an update leaves running, is stopped and replaced; a newer one is joined.
 
 With ``CORTEX_MEMORY_URL`` set, every command is that server's client, and nothing local starts.
 """
@@ -27,12 +28,14 @@ from typing import Any, Dict, Optional
 
 import cortex_core
 
+from .engine import API_VERSION
 from .settings import SECRETS, SETTINGS, Settings, model_settings
 from .sources import repository_root
 from .transport import opener
 
 START_TIMEOUT = 120.0
 STOP_TIMEOUT = 30.0
+LEAVE_TIMEOUT = 10.0                      # a service gives its record back, then closes the store
 POLL = 0.5
 PING_TIMEOUT = 5.0
 TIMEOUT = 408                             # a ClientError's status when a service is there, but slow
@@ -175,13 +178,32 @@ def _join(settings: Settings, *, locked: bool) -> Optional[Client]:
         return None
     if _alive(int(record.get("pid", 0))):
         client = _answers(record)
-        if client is not None:
+        if client is not None and _older(record):
+            if not locked:
+                return None
+            _retire(settings, record)
+        elif client is not None:
             _compare(settings, record)
             return client
     if locked:                            # only the lock's holder removes it: a service may be starting
         with contextlib.suppress(OSError):
             (settings.home / "service.json").unlink()                 # stale: removed
     return None
+
+
+def _older(record: Dict[str, Any]) -> bool:
+    """Whether the service speaks an earlier API: it would ignore what this command asks."""
+    api = record.get("api")
+    return not isinstance(api, int) or api < API_VERSION
+
+
+def _retire(settings: Settings, record: Dict[str, Any]) -> None:
+    """Stop an older service, and wait until it left the store. What it was indexing, the next one takes up."""
+    print(f"cortex-memory: the local service is an older version, {record.get('version')}: it is replaced", file=sys.stderr)
+    stop(settings)
+    deadline = time.time() + LEAVE_TIMEOUT
+    while _alive(int(record["pid"])) and time.time() < deadline:
+        time.sleep(0.1)
 
 
 def _compare(settings: Settings, record: Dict[str, Any]) -> None:

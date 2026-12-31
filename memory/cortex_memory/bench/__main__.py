@@ -11,6 +11,7 @@
     follow              one model, its time told against the default's on the same machine (follow.py)
     table               several `follow` results in one table, beside the numbers recorded
     plan                the models a run of the `memory-bench` workflow measures, as its matrix
+    dropped [--model M] what a dropped model gives back to the system (dropped.py)
 
 The command `cortex-memory bench` takes this over in phase 4.
 """
@@ -274,6 +275,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     drift = sub.add_parser("drift")
     drift.add_argument("setup")
     drift.add_argument("--models", default=os.environ.get("CORTEX_MEMORY_MODELS"))
+    dropped = sub.add_parser("dropped")
+    dropped.add_argument("--model", default="")
+    dropped.add_argument("--models", default=os.environ.get("CORTEX_MEMORY_MODELS"))
     for command in (decide, drift):
         command.add_argument("--t", nargs="+", type=float, help="the cosines to cut at; default 0.30 to 0.95")
     from . import follow
@@ -281,6 +285,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parser.parse_args(argv)
     if args.command in follow.COMMANDS:
         return follow.COMMANDS[args.command](ROOT, args)
+    if args.command == "dropped":
+        from .dropped import cmd_dropped
+        return cmd_dropped(args.model, args.models)
     if args.command == "check":
         return cmd_check(ROOT)
     if args.command == "run":

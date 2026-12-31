@@ -15,7 +15,7 @@ import support  # the import path, first
 
 from cortex_memory import cli, push
 from cortex_memory import client as client_module
-from cortex_memory.client import Client, ClientError
+from cortex_memory.client import API_VERSION, Client, ClientError
 from cortex_memory.settings import load
 from cortex_memory.sources import SourceError
 
@@ -72,8 +72,9 @@ class JoinTest(ServerCase):
         self.settings = load({"CORTEX_MEMORY_HOME": folder.name})
         self.record = Path(folder.name) / "service.json"
 
-    def join(self, port, instance="x", *, locked=True):
-        self.record.write_text(json.dumps({"pid": os.getpid(), "port": port, "token": "t", "instance": instance}))
+    def join(self, port, instance="x", *, locked=True, api=API_VERSION):
+        self.record.write_text(json.dumps({"pid": os.getpid(), "port": port, "token": "t", "instance": instance,
+                                           "api": api}))
         with mock.patch.object(client_module, "PING_TIMEOUT", 0.3):
             return client_module._join(self.settings, locked=locked)
 
@@ -87,6 +88,21 @@ class JoinTest(ServerCase):
         service.slow.set()
         self.assertIsNotNone(self.join(service.server_port))
         self.assertEqual({path for _, path, _ in service.asked}, {"/v1/status?brief=1"})
+
+    def test_an_older_service_is_stopped_under_the_lock_alone_and_a_newer_one_joined(self):
+        service = self.server(body=json.dumps({"instance": "x"}).encode())
+        with mock.patch.object(client_module, "stop") as stopped, mock.patch.object(client_module, "LEAVE_TIMEOUT", 0), \
+                redirect_stderr(io.StringIO()):
+            for api in (None, API_VERSION - 1):
+                self.assertIsNone(self.join(service.server_port, locked=False, api=api))
+                self.assertTrue(self.record.exists())
+                stopped.assert_not_called()
+                self.assertIsNone(self.join(service.server_port, api=api))
+                self.assertFalse(self.record.exists())
+                stopped.assert_called_once()
+                stopped.reset_mock()
+            self.assertIsNotNone(self.join(service.server_port, api=API_VERSION + 1))
+            stopped.assert_not_called()
 
     def test_the_service_is_given_no_folder_of_the_project_on_its_path(self):
         base = Path(self.record.parent).resolve()
@@ -177,6 +193,17 @@ class CommandTest(ServerCase):
                 self.assertEqual(got, code, err)
                 self.assertIn(words, err)
         self.assertEqual(server.asked, [])
+
+    def test_a_source_being_read_is_said_to_a_person(self):
+        row = {"id": "example.test/docs", "ref": "main", "role": "service", "alias": "api", "answers": False, "done": 0,
+               "total": None, "seconds_left": None, "error": ""}
+        for given, said in (
+                ({}, "[service @api]: compared with the index — it does not answer yet"),
+                ({"done": 30, "total": 90, "seconds_left": 60}, "30 of 90 chunks, about 60 s left — it does not"),
+                ({"done": 30, "total": 900, "seconds_left": 290, "answers": True}, "about 5 min left — it answers as it was"),
+                ({"error": "no endpoint"}, "its last read failed: no endpoint")):
+            line, = cli.reading_lines([{**row, **given}])
+            self.assertIn(said, line)
 
     def test_a_source_dropped_is_asked_with_the_index_token(self):
         server = self.server(body=b'{"source": "x", "points": 3}')

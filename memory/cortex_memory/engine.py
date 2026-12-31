@@ -5,6 +5,9 @@ Two modes. **Local**: the service of one machine; it reads the checkouts it is n
 in ``checkouts.json``, and re-reads them before a search. **Server**: a team's; it holds committed
 text only, one ref per source at one commit, recorded per collection in ``state.json``, and takes
 pushes as tasks under a lock (§3.4, *Pushing to a server*).
+
+A search waits a few seconds at most for the checkouts it re-reads, and a source answers once it was
+read whole — locally ``whole.json`` says which, on a server ``state.json`` (§9, 2026-12-29).
 """
 
 from __future__ import annotations
@@ -25,16 +28,23 @@ from cortex_core.vectors import Filter, Match, VectorStoreError
 
 from . import __version__
 from .embedders import EmbedderError
-from .indexer import Indexer, Listed, MissingText, Report, collection_name
+from .indexer import Indexer, Listed, MissingText, Plan, Report, collection_name
 from .settings import DEFAULT_MODEL, DEFAULT_WINDOW, SPARSE_CHOICES, TESTING_EMBEDDER, Settings
 from .sources import Source, SourceError, project_sources, spec_version_of, working_tree
+from .turns import FIRST_READ, REREAD, Reading, Turns
 
-API_VERSION = 1
+API_VERSION = 2                       # 1: 1.11's. A client replaces an older local service
 REFRESH_EVERY = 30.0                  # seconds between two re-reads of a local checkout (§3.8)
-DROP_WAIT = 10.0                      # seconds a drop waits for the index or push that holds the store
+REFRESH_WAIT = 5.0                    # seconds a search waits for the model, then for the re-reads it needs…
+REFRESH_LEAST = 1.0                   # … and for these alone, when the model took them: an edit takes less
+MODEL_WAIT = 30.0                     # seconds a request waits for a model that loads
+DROP_WAIT = 10.0                      # seconds a drop waits for the sources being read or pushed
 MAX_LIMIT = 50
 CLASSES = ("cascade", "docs")
 KINDS = ("git", "spec", "local")
+#: What the search tool says to an agent of an answer that may lack a source.
+INDEXING = ("`indexing` lists the sources being read now: one whose `answers` is false has no hit here yet — say "
+            "so, and search again later; an empty list means that every source was read.")
 
 
 class Refused(Exception):
@@ -45,6 +55,11 @@ class Refused(Exception):
 class Conflict(Refused):
     """A push that does not apply as it stands: 409 — read the server's list again."""
     status = 409
+
+
+class Loading(Refused):
+    """The model is not loaded yet: 503 — the same request, later."""
+    status = 503
 
 
 def now() -> str:
@@ -135,6 +150,10 @@ class LockedStore:
     def __init__(self, store, lock):
         self._store, self._lock = store, lock
         self.capabilities = store.capabilities
+
+    def together(self):
+        """Several calls, with none of another thread's between them."""
+        return self._lock
 
     def __getattr__(self, name):
         attr = getattr(self._store, name)
@@ -230,11 +249,14 @@ class Engine:
         self.instance = uuid.uuid4().hex
         self.started = now()
         self.lock = threading.RLock()           # the state files, the locks of pushes
-        self.writing = threading.RLock()        # one index, push or drop at a time
+        self.turns = Turns()                    # who writes the store, batch by batch, and when a drop may
         self.store_lock = threading.RLock()     # every call to the store
         self.tasks: Dict[str, Task] = {}
         self.busy: Dict[Tuple[str, str], str] = {}          # (source, collection) → task id
-        self.refreshed: Dict[Tuple[str, str], float] = {}
+        self.refreshed: Dict[Tuple[str, str], float] = {}   # when each checkout was last read
+        self.reads = threading.Condition()                  # of the two below
+        self.readings: Dict[Tuple[str, str], Reading] = {}  # the sources being read: one task at a time each
+        self.failed: Dict[Tuple[str, str], str] = {}        # why the last read of a source failed
         self.ready = threading.Event()
         self.failure = ""
         self.store = None
@@ -253,6 +275,8 @@ class Engine:
                 embedder, sparse = build_embedder(self.settings)
                 indexer = Indexer(self.store, embedder, sparse)
                 indexer.ensure()
+                if not self.server and not self.store.count(indexer.collection):
+                    self._forget(collection=indexer.collection)            # its folder was removed by hand
                 self.indexer = indexer
                 self.model = embedder.model_id
             except Exception as error:                     # the reason goes to status
@@ -262,14 +286,24 @@ class Engine:
         threading.Thread(target=run, name="cortex-memory-load", daemon=True).start()
 
     def close(self) -> None:
+        self.turns.close()
         if self.store is not None:
             try:
                 self.store.close()
             except Exception:
                 pass
 
-    def require(self) -> Indexer:
-        self.ready.wait()
+    @property
+    def working(self) -> bool:
+        """Whether a task or a source's read runs: the service does not stop meanwhile."""
+        return bool(self.readings) or any(t.state == "running" for t in list(self.tasks.values()))
+
+    def require(self, *, background: bool = False) -> Indexer:
+        """The indexer, once the model is loaded: a request waits for it a while, what runs in the
+        ``background`` as long as a first download takes."""
+        if not self.ready.wait(None if background else MODEL_WAIT):
+            raise Loading(f"the model {self.model} is still loading: the first time, it is downloaded, which takes "
+                          "minutes — ask again once `cortex-memory status` says it is ready")
         if self.failure or self.indexer is None:
             again = "" if self.server else "; once that is put right, `cortex-memory stop`, and the next command loads it"
             raise EmbedderError(f"the model failed to load — {self.failure}{again}")
@@ -301,6 +335,36 @@ class Engine:
                 "spec_version": source.spec_version, "indexed_at": now(), "skipped": skipped}
             write_json(self.state_file, data)
 
+    # -- the sources read whole ----------------------------------------------------------------
+
+    @property
+    def whole_file(self) -> Path:
+        return self.settings.home / "whole.json"
+
+    def whole(self) -> set:
+        """The sources the current collection holds whole, by id and ref: the ones that answer."""
+        if self.server:
+            return {(sid, row["ref"]) for sid, row in self.state().get(self.collection, {}).items()}
+        with self.lock:
+            rows = read_json(self.whole_file, {}).get(self.collection, [])
+        return {(row["id"], row["ref"]) for row in rows}
+
+    def _forget(self, gone=lambda key: True, *, collection: str = "") -> None:
+        """Local sources that are whole no longer, in every collection or in one."""
+        with self.lock:
+            data = read_json(self.whole_file, {})
+            for name in [collection] if collection else list(data):
+                data[name] = [row for row in data.get(name, []) if not gone((row["id"], row["ref"]))]
+            write_json(self.whole_file, {name: rows for name, rows in data.items() if rows})
+
+    def _record_whole(self, source: Source) -> None:
+        with self.lock:
+            data = read_json(self.whole_file, {})
+            rows = data.setdefault(self.collection, [])
+            rows[:] = [row for row in rows if (row["id"], row["ref"]) != (source.id, source.ref)]
+            rows.append({"id": source.id, "ref": source.ref, "read_at": now()})
+            write_json(self.whole_file, data)
+
     # -- tasks ---------------------------------------------------------------------------------
 
     def _start(self, task: Task, work) -> Task:
@@ -324,11 +388,6 @@ class Engine:
             raise Refused(f"no task {task_id}: the service restarted since, or the id is wrong")
         return found
 
-    def _progress(self, task: Task):
-        def update(done: int, total: int) -> None:
-            task.done, task.total = done, total
-        return update
-
     # -- searching -----------------------------------------------------------------------------
 
     def _resolve(self, sources: Sequence[Mapping[str, Any]]) -> List[Tuple[Source, str, str]]:
@@ -343,29 +402,90 @@ class Engine:
             resolved.append((source, role, alias))
         return resolved
 
-    def _refresh(self, source: Source, role: str, alias: str, docs: Optional[Sequence[str]]) -> None:
-        """Locally, re-read a checkout before a search, at most once every 30 seconds (§3.8). The docs
-        roots its last ``index`` was given hold until the next; ``docs`` are those of a first read."""
+    def _reread(self, source: Source, role: str, alias: str, docs: Optional[Sequence[str]]) -> Optional[Reading]:
+        """Locally, the read of a checkout that a search needs first: the one that runs, or a new one, at
+        most once every 30 seconds (§3.8). The docs roots its last ``index`` was given hold until the
+        next; ``docs`` are those of a first read."""
         if self.server or not source.root or not Path(source.root).is_dir():
-            return
-        key = (source.id, source.ref)
-        if time.time() - self.refreshed.get(key, 0.0) < REFRESH_EVERY:
-            return
-        with self.writing:
-            if time.time() - self.refreshed.get(key, 0.0) < REFRESH_EVERY:
-                return
-            recorded = self._recorded(source)
-            if recorded:
-                docs = recorded.get("docs")
-            report = self._index(source, docs)
-            self.refreshed[key] = time.time()
-            self._remember(None if recorded else source.root, source, role, alias, docs, report)
+            return None
+        reading = Reading(source)
+        with self.reads:
+            running = self.readings.get(reading.key)
+            if running or time.time() - self.refreshed.get(reading.key, 0.0) < REFRESH_EVERY:
+                return running
+            self.readings[reading.key] = reading
 
-    def _index(self, source: Source, docs: Optional[Sequence[str]], *, rebuild: bool = False) -> Report:
+        def work(reading: Reading) -> None:
+            recorded = self._recorded(source)
+            roots = recorded.get("docs") if recorded else docs
+            self._read(reading, None if recorded else source.root, role, alias, roots)
+        self._in_background(lambda: self._run(reading, work))
+        return reading
+
+    @staticmethod
+    def _in_background(work) -> None:
+        threading.Thread(target=work, name="cortex-memory-read", daemon=True).start()
+
+    def _run(self, reading: Reading, work) -> None:
+        """Do ``work``, the read of a source, already in ``readings``; its failure is kept, never raised."""
         try:
-            return self.require().index(source, working_tree(source), docs=docs, rebuild=rebuild)
+            with self.turns.writing():
+                work(reading)
+            self.failed.pop(reading.key, None)
+        except Exception as error:
+            reading.failure = error
+            self.failed[reading.key] = str(error) or type(error).__name__
+            if os.environ.get("CORTEX_MEMORY_TRACE"):
+                traceback.print_exc()
+        finally:
+            with self.reads:
+                del self.readings[reading.key]
+                self.reads.notify_all()
+            reading.ended.set()
+
+    def _enter(self, reading: Reading) -> None:
+        """Take the place of a source's one read, once the one that runs ended."""
+        with self.reads:
+            self.reads.wait_for(lambda: reading.key not in self.readings)
+            self.readings[reading.key] = reading
+
+    def _read(self, reading: Reading, project: Optional[str], role: str, alias: str,
+              docs: Optional[Sequence[str]], *, rebuild: bool = False) -> None:
+        """Bring the store to a checkout as it is now, then record it, whole."""
+        source, indexer, began = reading.source, self.require(background=True), time.time()
+        first = rebuild or reading.key not in self.whole()
+        try:
+            plan = indexer.plan(source, working_tree(source), docs=docs, rebuild=rebuild)
         except SourceError as error:                           # of the project's sources, which one
             raise SourceError(f"{source.id}: {error}") from None
+        if rebuild:
+            self._forget(lambda key: key == reading.key)
+        reading.report = self._write(reading, plan, first)
+        self._remember(project, source, role, alias, docs, reading.report)
+        self._record_whole(source)
+        self.refreshed[reading.key] = began                    # an edit made since is read by the next
+
+    def _write(self, reading: Reading, plan: Plan, first: bool) -> Report:
+        rank = FIRST_READ if first else REREAD
+        return self.require().write(plan, turn=lambda left: self.turns.batch((rank, left)), progress=reading.progress)
+
+    def _indexing(self, sources: Sequence[Mapping[str, Any]]) -> Tuple[List[dict], set]:
+        """The sources being read among ``sources`` — every one when none is named —, and how far each is;
+        then the sources that answer, looked at second: one read whole meanwhile is among them."""
+        named = {(s.id, "" if self.server else s.ref): (role, alias)            # a client knows no server's ref
+                 for s, role, alias in map(wire_source, sources)}
+        with self.reads:
+            readings = list(self.readings.values())
+        whole, rows = self.whole(), []
+        for reading in sorted(readings, key=lambda r: r.key):
+            key = (reading.source.id, "") if self.server else reading.key
+            if named and key not in named:
+                continue
+            role, alias = named.get(key, ("", ""))
+            rows.append({"id": reading.source.id, "ref": reading.source.ref, "role": role, "alias": alias,
+                         "answers": reading.key in whole, "done": reading.done, "total": reading.total,
+                         "seconds_left": reading.seconds_left, "error": self.failed.get(reading.key, "")})
+        return rows, whole
 
     def _recorded(self, source: Source) -> Optional[dict]:
         """What ``checkouts.json`` holds of a checkout: the same in every project that names it."""
@@ -395,7 +515,9 @@ class Engine:
             write_json(self.state_file, data)
 
     def search(self, query: str, sources: Sequence[Mapping[str, Any]], *, limit: int = 8,
-               classes: Sequence[str] = ()) -> List[dict]:
+               classes: Sequence[str] = ()) -> dict:
+        """``hits``, of the sources read whole, and ``indexing``: those being read, whether each answers
+        meanwhile, and how far it is. Empty when everything was read."""
         if not isinstance(query, str) or not query.strip():
             raise Refused("a search needs a query")
         if not isinstance(limit, int) or not 0 < limit <= MAX_LIMIT:
@@ -405,15 +527,20 @@ class Engine:
             raise Refused(f"`class` is cascade, docs or both, not {unknown[0]!r}")
         if not sources:
             raise Refused("a search names the sources to search in")
+        deadline = time.monotonic() + REFRESH_WAIT
         indexer = self.require()
+        deadline = max(deadline, time.monotonic() + REFRESH_LEAST)
         resolved = self._resolve(sources)
-        if not resolved:
-            return []
         given = {(raw["id"], raw.get("ref", "")): raw.get("docs") for raw in sources}
-        for source, role, alias in resolved:
-            self._refresh(source, role, alias, given.get((source.id, source.ref)))
-        roles = {(s.id, s.ref): (role, alias) for s, role, alias in resolved}
-        hits = indexer.search(query, [s for s, _, _ in resolved], limit=limit, classes=tuple(classes))
+        reads = [self._reread(source, role, alias, given.get((source.id, source.ref)))
+                 for source, role, alias in resolved]
+        for reading in filter(None, reads):
+            if reading.ended.wait(max(0.0, deadline - time.monotonic())) and reading.failure:
+                raise reading.failure
+        indexing, whole = self._indexing(sources)
+        ready = [(s, role, alias) for s, role, alias in resolved if (s.id, s.ref) in whole]
+        roles = {(s.id, s.ref): (role, alias) for s, role, alias in ready}
+        hits = indexer.search(query, [s for s, _, _ in ready], limit=limit, classes=tuple(classes)) if ready else []
         found = []
         for hit in hits:
             p = hit.payload
@@ -426,7 +553,7 @@ class Engine:
                 "score": hit.score, "dense_score": hit.dense_score, "sparse_rank": hit.sparse_rank,
                 "sparse_score": hit.sparse_score,
             })
-        return found
+        return {"hits": found, "indexing": indexing}
 
     # -- status --------------------------------------------------------------------------------
 
@@ -448,7 +575,8 @@ class Engine:
         """Answers before the model is loaded."""
         from .qdrant_store import LOCAL_POINTS_MARK
         loaded = self.loaded
-        data: Dict[str, Any] = {**self.brief(), "collections": [], "sources": [], "warnings": []}
+        data: Dict[str, Any] = {**self.brief(), "collections": [], "sources": [], "warnings": [],
+                                "indexing": self._indexing(sources)[0]}
         home = self.settings.home
         data["disk"] = {"index": None if self.settings.qdrant_url else on_disk(home / "index"),
                         "models": on_disk(models_folder(self.settings))}
@@ -508,22 +636,33 @@ class Engine:
                 raise Refused(f"{source.id}: its checkout {source.root!r} is not a folder of this machine")
         task = Task(uuid.uuid4().hex, "index", total=len(resolved))
 
+        def read(source: Source, role: str, alias: str) -> Reading:
+            reading = Reading(source)
+
+            def work(reading: Reading) -> None:
+                self._read(reading, project, role, alias, docs, rebuild=rebuild)
+
+            def run() -> None:
+                self._enter(reading)
+                self._run(reading, work)
+            self._in_background(run)
+            return reading
+
         def work(task: Task) -> None:
-            self.require()
-            unread = []
-            for source, role, alias in resolved:
-                with self.writing:
-                    try:
-                        report = self._index(source, docs, rebuild=rebuild)
-                    except SourceError as error:               # the others are read all the same
-                        unread.append(str(error))
-                        continue
-                    self.refreshed[(source.id, source.ref)] = time.time()
-                    self._remember(project, source, role, alias, docs, report)
-                row = asdict(report)
+            self.require(background=True)
+            unread, failures = [], []
+            readings = [(read(*row), row) for row in resolved]                  # side by side: `Turns` orders them
+            for reading, (source, role, alias) in readings:
+                reading.ended.wait()
+                if reading.failure:                            # the others are read all the same
+                    (unread if isinstance(reading.failure, SourceError) else failures).append(reading.failure)
+                    continue
+                row = asdict(reading.report)
                 row.update(role=role, alias=alias, ref=source.ref)
                 task.reports.append(row)
                 task.done += 1
+            if failures:
+                raise failures[0]
             named = {(source.id, source.ref) for source, _, _ in resolved}
             with self.lock:                                    # the sources the project no longer names
                 data = self.state()
@@ -531,26 +670,24 @@ class Engine:
                 entry["sources"] = [row for row in entry["sources"] if (row["id"], row["ref"]) in named]
                 write_json(self.state_file, data)
             if unread:
-                raise SourceError("; ".join(unread))
+                raise SourceError("; ".join(map(str, unread)))
         return self._start(task, work)
 
     @contextmanager
     def _alone(self, source_id: str = "") -> Iterator[None]:
-        """The store to a drop alone, both locks held. An index or a push may hold it longer than the
+        """The store to a drop alone, and the state files. An index or a push may last longer than the
         caller waits for its answer: a conflict, at once when it is a push of the same source."""
         def pushed() -> None:
             if any(k[0] == source_id for k in self.busy):
                 raise Conflict(f"{source_id}: a push of it is running; try again once it ended")
         with self.lock:
             pushed()
-        if not self.writing.acquire(timeout=DROP_WAIT):
-            raise Conflict("an index or a push is running: nothing was dropped; try again once it ended")
-        try:
+        with self.turns.alone(DROP_WAIT) as free:
+            if not free:
+                raise Conflict("an index or a push is running: nothing was dropped; try again once it ended")
             with self.lock:
                 pushed()
                 yield
-        finally:
-            self.writing.release()
 
     @staticmethod
     def _read_now(data: Mapping[str, Any]) -> set:
@@ -604,8 +741,10 @@ class Engine:
             for info in self.store.collections():
                 if info.name != indexer.collection and not shared:
                     self.store.drop_collection(info.name)
+                    self._forget(collection=info.name)
                     dropped["collections"].append(info.name)
             write_json(self.state_file, data)
+            self._forget(lambda key: not live.get(key, False))
             self.refreshed = {}                                # what was dropped is read again when searched
         return dropped
 
@@ -674,12 +813,18 @@ class Engine:
             task = Task(uuid.uuid4().hex, "push", source=source.id)
             self.busy[key] = task.id
 
+        def write(reading: Reading) -> None:
+            reading.report = self._write(reading, indexer.plan_listed(source, listed), found is None)
+            self._record(source, commit, skipped)            # once every section is written, and only then
+
         def work(task: Task) -> None:
+            reading = Reading(source, task=task)
             try:
-                with self.writing:
-                    report = indexer.apply(source, listed, self._progress(task))
-                task.reports.append(asdict(report))
-                self._record(source, commit, skipped)        # once the task ends, and only then
+                self._enter(reading)
+                self._run(reading, write)
+                if reading.failure:
+                    raise reading.failure
+                task.reports.append(asdict(reading.report))
             finally:
                 with self.lock:
                     self.busy.pop(key, None)
@@ -702,6 +847,8 @@ class Engine:
                 for entry in data.values():
                     entry["sources"] = [s for s in entry["sources"] if s["id"] != source_id]
             write_json(self.state_file, data)
+            if not self.server:
+                self._forget(lambda key: key[0] == source_id)
             self.refreshed = {k: v for k, v in self.refreshed.items() if k[0] != source_id}
         return {"source": source_id, "points": dropped}
 

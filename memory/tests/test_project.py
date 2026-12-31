@@ -76,6 +76,12 @@ class WorkspaceTest(unittest.TestCase):
         self.assertEqual(task.state, "done", task.error)
         return items, {r["source"]: r for r in task.reports}
 
+    def hits(self, *args, **kwargs):
+        """What a search finds, every source read."""
+        answer = self.engine.search(*args, **kwargs)
+        self.assertEqual(answer["indexing"], [])
+        return answer["hits"]
+
     def test_a_2b_workspace_indexes_each_repository_as_its_own_source(self):
         root = self.workspace("ws")
         items, reports = self.index(root)
@@ -88,8 +94,8 @@ class WorkspaceTest(unittest.TestCase):
         self.assertEqual(team["skipped"], [])
         api = reports["example.test/team/api"]
         self.assertEqual([p for p, _ in api["skipped"]], ["roles/webserver/tasks.md"])   # Ansible, no cascade
-        hits = self.engine.search("personal data region", [self.wire(items, "example.test/team/agents")],
-                                  classes=["cascade"])
+        hits = self.hits("personal data region", [self.wire(items, "example.test/team/agents")],
+                         classes=["cascade"])
         self.assertEqual(hits[0]["path"], "capabilities/compliance/gdpr.md")
         self.assertEqual(hits[0]["role"], "team")
 
@@ -135,8 +141,8 @@ class WorkspaceTest(unittest.TestCase):
             write(root, {"agents/roles/who.md": f"# Who\n\nThe team of {name}.\n",
                          "api/docs/who.md": f"# Who\n\nThe service of {name}.\n"})
             items[name], _ = self.index(root)
-        found = self.engine.search("who", [self.wire(items["one"], "example.test/team/api"),
-                                           self.wire(items["two"], "example.test/team/agents")], limit=50)
+        found = self.hits("who", [self.wire(items["one"], "example.test/team/api"),
+                                  self.wire(items["two"], "example.test/team/agents")], limit=50)
         texts = {hit["text"] for hit in found if hit["path"].endswith("who.md")}
         self.assertEqual({t.rsplit("\n", 1)[-1] for t in texts}, {"The service of one.", "The team of two."})
 
@@ -147,7 +153,8 @@ class WorkspaceTest(unittest.TestCase):
         for name, ref in (("one", "main"), ("two", "next"), ("one", "next")):
             source = Source(name, "git", str(self.base / "docs"), ref)
             self.engine.require().index(source, working_tree(source))
-        found = self.engine.search("the docs", [{"id": "one", "ref": "main"}, {"id": "two", "ref": "next"}], limit=50)
+            self.engine._record_whole(source)
+        found = self.hits("the docs", [{"id": "one", "ref": "main"}, {"id": "two", "ref": "next"}], limit=50)
         self.assertEqual(sorted(hit["source"] for hit in found), ["one", "two"])
 
     def test_a_layer_or_a_service_names_its_sources(self):
@@ -164,7 +171,7 @@ class WorkspaceTest(unittest.TestCase):
         roles = {i.source.id: i.roles for i in items}
         self.assertEqual(roles["example.test/team/guide"], (("docs", ""),))
         self.assertEqual(reports["example.test/team/guide"]["added"], 1)      # the .mdx, not the README
-        hits = self.engine.search("install the product", [self.wire(items, "example.test/team/guide")])
+        hits = self.hits("install the product", [self.wire(items, "example.test/team/guide")])
         self.assertEqual(hits[0]["path"], "src/content/docs/start.mdx")
         self.assertEqual(hits[0]["role"], "docs")
 
@@ -172,7 +179,7 @@ class WorkspaceTest(unittest.TestCase):
         """The docs a search of the project finds, its checkouts read again first."""
         from cortex_memory.push import resolve, wire
         self.engine.refreshed.clear()
-        found = self.engine.search("notes and docs", [wire(i, docs) for i in resolve(root)[1]], classes=["docs"])
+        found = self.hits("notes and docs", [wire(i, docs) for i in resolve(root)[1]], classes=["docs"])
         return sorted({hit["path"] for hit in found})
 
     def test_the_docs_roots_an_index_was_given_hold_until_the_next(self):
@@ -287,14 +294,14 @@ class WorkspaceTest(unittest.TestCase):
         self.index(root)                                       # the project names the guide no longer
         self.assertEqual(len(self.engine.drop_stale()["sources"]), 1)
         self.assertNotIn("example.test/team/guide", self.points())
-        self.assertTrue(self.engine.search("install the product", [self.wire(items, "example.test/team/guide")]))
+        self.assertTrue(self.hits("install the product", [self.wire(items, "example.test/team/guide")]))
 
     def test_a_drop_while_an_index_holds_the_store_is_refused_after_a_short_wait(self):
         self.stale()
         points, held, done = self.points(), threading.Event(), threading.Event()
 
         def index():
-            with self.engine.writing:
+            with self.engine.turns.writing():
                 held.set()
                 done.wait(30)
         thread = threading.Thread(target=index)
@@ -313,10 +320,11 @@ class WorkspaceTest(unittest.TestCase):
         self.assertEqual(self.points(), points - {"example.test/other"})
         self.engine.drop_stale()
         self.assertEqual(self.points(), set())
-        given_back = threading.Thread(target=lambda: self.engine.writing.acquire(timeout=5) and done.clear())
+        given_back = threading.Thread(target=index, daemon=True)
+        held.clear()
         given_back.start()
-        given_back.join()
-        self.assertFalse(done.is_set(), "a drop kept the store")
+        self.assertTrue(held.wait(5), "a drop kept the store")
+        given_back.join(5)
 
     def test_drop_stale_leaves_what_may_be_another_machine_s(self):
         other = self.stale()

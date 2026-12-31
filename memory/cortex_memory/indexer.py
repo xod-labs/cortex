@@ -4,23 +4,33 @@ A source's files are split into sections; a section whose hash and class did not
 embedded nor written again; the points of a section that is gone — its file removed, or no longer selected
 — are deleted. A rebuild drops the source's points first. One collection holds one model's
 vectors: ``cortex_documents__<model slug>``.
+
+A read has two steps (§9, 2026-12-29). ``plan`` compares the source with the store, and writes nothing.
+``write`` embeds and writes batch by batch, about two seconds each, so that another source's batch can
+pass between two. A changed section's old points go in the batch that replaces them; those of a
+section that is gone go last.
 """
 
 from __future__ import annotations
 
 import re
+import time
+from collections import deque
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Callable, ContextManager, Deque, Dict, List, Optional, Sequence, Tuple
 
 from cortex_core.vectors import Filter, Match, Point, Query, VectorStoreError
 
-from .chunking import chunk_section
+from .chunking import Chunk, chunk_section
 from .ids import point_id
 from .sections import Key, Section, split_sections
 from .sources import Selection, Source, Tree, select
 
-BATCH = 64
+BATCH = 64                            # chunks a batch holds at most, but for a section that holds more
+FIRST_BATCH = 8                       # while the model's pace is not known
+BATCH_SECONDS = 2.0                   # what a batch is cut to, at the pace of the one before
 
 
 def collection_name(model_id: str) -> str:
@@ -62,6 +72,20 @@ class MissingText(VectorStoreError):
     """A listed section whose hash the store does not hold, sent without its text."""
 
 
+@dataclass
+class Plan:
+    """What a source's read has to write, the store as it was when it was planned."""
+    source: Source
+    report: Report
+    todo: List[Tuple[Section, List[Chunk], List[str]]]   # each section to write, its chunks, the points it replaces
+    gone: List[str]                                      # the points of the sections gone from the source
+    rebuild: bool = False
+
+    @property
+    def total(self) -> int:
+        return sum(len(chunks) for _, chunks, _ in self.todo)
+
+
 def sections_of(tree: Tree, selection: Selection) -> List[Section]:
     found: List[Section] = []
     for path, cls in selection.files:
@@ -75,60 +99,49 @@ class Indexer:
         self.embedder = embedder
         self.sparse = sparse if sparse is not None and "hybrid" in store.capabilities else None
         self.collection = collection_name(embedder.model_id)
+        self.together = getattr(store, "together", nullcontext)      # one hold of a store that locks each call
+        self.pace: Optional[float] = None                            # the last batch's seconds a chunk
 
     def ensure(self) -> None:
         self.store.ensure_collection(self.collection, model_id=self.embedder.model_id,
                                      dimension=self.embedder.dimension, sparse=self.sparse is not None)
 
     def held(self, source: Source) -> Dict[Key, Tuple[str, List[str], str]]:
-        """The source's sections in the store: their hash, their points' ids and their class."""
+        """The source's sections in the store: their hash, their points' ids and their class. One that
+        lacks some of its chunks has no hash: an embedded store writes point by point, and was killed."""
         held: Dict[Key, Tuple[str, List[str], str]] = {}
+        chunks: Dict[Key, Optional[int]] = {}
         for pid, payload in self.store.points(self.collection, source_filter(source)):
             key = (payload["path"], tuple(payload["heading"]), payload["occurrence"])
             held.setdefault(key, (payload["hash"], [], payload["class"]))[1].append(pid)
-        return held
+            chunks[key] = payload.get("chunks")                  # none in what 1.11 wrote
+        return {key: (found[0] if chunks[key] in (None, len(found[1])) else "", *found[1:])
+                for key, found in held.items()}
 
-    def index(self, source: Source, tree: Tree, *, docs: Optional[Sequence[str]] = None,
-              rebuild: bool = False) -> Report:
+    def plan(self, source: Source, tree: Tree, *, docs: Optional[Sequence[str]] = None,
+             rebuild: bool = False) -> Plan:
         self.ensure()
         selection = select(tree, docs)
         report = Report(source.id, skipped=list(selection.skipped))
-        current = sections_of(tree, selection)             # before the delete: a file that cannot be read stops here
-        if rebuild:
-            self.store.delete(self.collection, where=source_filter(source))
+        current = sections_of(tree, selection)             # before any write: a file that cannot be read stops here
         held = {} if rebuild else self.held(source)
-
-        doomed: List[str] = []
-        todo: List[Section] = []
+        todo = []
         for section in current:
             found = held.pop(section.key, None)
             if found and (found[0], found[2]) == (section.hash, section.cls):
                 report.unchanged += 1
-                continue
-            if found:
-                doomed.extend(found[1])
-                report.updated += 1
             else:
-                report.added += 1
-            todo.append(section)
-        for _, ids, _ in held.values():                    # sections gone from the source
-            doomed.extend(ids)
-            report.deleted += 1
-        if doomed:
-            self.store.delete(self.collection, ids=doomed)
-        report.chunks = self._write(source, todo)
-        return report
+                todo.append(self._todo(section, found, report))
+        return self._plan(source, report, todo, held, rebuild)
 
-    def apply(self, source: Source, listed: Sequence[Listed],
-              progress: Optional[Callable[[int, int], None]] = None) -> Report:
-        """Bring the source to ``listed``, its full list of sections (a push, §3.4): a section whose
-        hash and class the store holds is kept, another must come with its text, one not listed is
-        deleted. Raises ``MissingText`` before writing anything."""
+    def plan_listed(self, source: Source, listed: Sequence[Listed]) -> Plan:
+        """The plan that brings the source to ``listed``, its full list of sections (a push, §3.4): a
+        section whose hash and class the store holds is kept, another must come with its text, one not
+        listed is deleted. Raises ``MissingText`` when a text is missing."""
         self.ensure()
         report = Report(source.id)
         held = self.held(source)
-        todo: List[Section] = []
-        doomed: List[str] = []
+        todo = []
         seen = set()
         for item in listed:
             if item.key in seen:
@@ -141,58 +154,85 @@ class Indexer:
             if item.text is None:
                 raise MissingText(f"{item.path}: the store holds no {item.cls} section of hash {item.hash[:12]}, "
                                   "and its text was not sent — read the list again")
-            if found:
-                doomed.extend(found[1])
-                report.updated += 1
-            else:
-                report.added += 1
-            todo.append(Section(item.path, tuple(item.heading), item.occurrence, item.text, item.cls))
-        for _, ids, _ in held.values():
-            doomed.extend(ids)
-            report.deleted += 1
-        if doomed:
-            self.store.delete(self.collection, ids=doomed)
-        report.chunks = self._write(source, todo, progress)
-        return report
+            section = Section(item.path, tuple(item.heading), item.occurrence, item.text, item.cls)
+            todo.append(self._todo(section, found, report))
+        return self._plan(source, report, todo, held)
 
-    def _write(self, source: Source, sections: Sequence[Section],
-               progress: Optional[Callable[[int, int], None]] = None) -> int:
-        """Embed and upsert, whole sections to a batch: a write cut short leaves no section half
-        written, so that a section whose hash the store holds has all its chunks."""
+    def _todo(self, section: Section, found, report: Report) -> Tuple[Section, List[Chunk], List[str]]:
+        if found:
+            report.updated += 1
+        else:
+            report.added += 1
+        return section, chunk_section(self.embedder, section.heading, section.text), found[1] if found else []
+
+    @staticmethod
+    def _plan(source: Source, report: Report, todo, left, rebuild: bool = False) -> Plan:
+        report.deleted = len(left)                         # sections gone from the source
+        return Plan(source, report, todo, [pid for _, ids, _ in left.values() for pid in ids], rebuild)
+
+    def index(self, source: Source, tree: Tree, *, docs: Optional[Sequence[str]] = None,
+              rebuild: bool = False) -> Report:
+        return self.write(self.plan(source, tree, docs=docs, rebuild=rebuild))
+
+    def write(self, plan: Plan, *, turn: Callable[[int], ContextManager] = lambda left: nullcontext(),
+              progress: Optional[Callable[[int, int], None]] = None) -> Report:
+        """Apply a plan, each batch in a ``turn`` of its own, asked with the chunks left to write. A
+        batch holds whole sections, and a section missing some of its chunks is written again (``held``):
+        one cut short leaves nothing that a next read does not put right."""
+        total, done = plan.total, 0
+        tell = progress or (lambda done, total: None)
+        tell(done, total)
+        if plan.rebuild:
+            with turn(total):
+                self.store.delete(self.collection, where=source_filter(plan.source))
         now = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
-        groups: List[List[Tuple[Section, int, str, str]]] = []
-        for section in sections:
-            groups.append([(section, chunk.index, chunk.text, chunk.embedded)
-                           for chunk in chunk_section(self.embedder, section.heading, section.text)])
-        batches: List[List[Tuple[Section, int, str, str]]] = []
-        for group in groups:
-            if batches and len(batches[-1]) + len(group) <= BATCH:
-                batches[-1].extend(group)
-            else:
-                batches.append(list(group))
-        total = sum(len(g) for g in groups)
-        done = 0
-        for batch in batches:
-            if not batch:
-                continue
-            texts = [embedded for _, _, _, embedded in batch]
-            dense = self.embedder.embed_documents(texts)
-            sparse = self.sparse.encode_documents(texts) if self.sparse else [None] * len(batch)
-            points = []
-            for (section, index, text, _), vector, sparse_vector in zip(batch, dense, sparse):
-                payload = {
-                    "kind": "document", "source": source.id, "ref": source.ref, "class": section.cls,
-                    "path": section.path, "heading": list(section.heading), "occurrence": section.occurrence,
-                    "chunk": index, "text": text, "spec_version": source.spec_version,
-                    "hash": section.hash, "indexed_at": now,
-                }
-                points.append(Point(point_id(source.id, source.ref, section.path, section.heading,
-                                             section.occurrence, index), vector, sparse_vector, payload))
+        todo = deque(plan.todo)
+        while todo:
+            with turn(total - done):
+                batch = self._batch(todo)
+                size = sum(len(chunks) for _, chunks, _ in batch)
+                began = time.monotonic()
+                self._replace(plan.source, batch, now)
+                self.pace = (time.monotonic() - began) / size
+            done += size
+            tell(done, total)
+        if plan.gone:
+            with turn(0):
+                self.store.delete(self.collection, ids=plan.gone)
+        plan.report.chunks = total
+        return plan.report
+
+    def _batch(self, todo: Deque) -> list:
+        """The next sections to write, about ``BATCH_SECONDS`` of them: one at least, however long."""
+        room = FIRST_BATCH if self.pace is None else BATCH_SECONDS / max(self.pace, BATCH_SECONDS / BATCH)
+        batch = [todo.popleft()]
+        size = len(batch[0][1])
+        while todo and size + len(todo[0][1]) <= room:
+            batch.append(todo.popleft())
+            size += len(batch[-1][1])
+        return batch
+
+    def _replace(self, source: Source, batch: list, now: str) -> None:
+        """Embed a batch, then put it in the place of the points it replaces."""
+        rows = [(section, chunk, len(chunks)) for section, chunks, _ in batch for chunk in chunks]
+        texts = [chunk.embedded for _, chunk, _ in rows]
+        dense = self.embedder.embed_documents(texts)
+        sparse = self.sparse.encode_documents(texts) if self.sparse else [None] * len(rows)
+        points = []
+        for (section, chunk, count), vector, sparse_vector in zip(rows, dense, sparse):
+            payload = {
+                "kind": "document", "source": source.id, "ref": source.ref, "class": section.cls,
+                "path": section.path, "heading": list(section.heading), "occurrence": section.occurrence,
+                "chunk": chunk.index, "chunks": count, "text": chunk.text, "spec_version": source.spec_version,
+                "hash": section.hash, "indexed_at": now,
+            }
+            points.append(Point(point_id(source.id, source.ref, section.path, section.heading,
+                                         section.occurrence, chunk.index), vector, sparse_vector, payload))
+        old = [pid for _, _, ids in batch for pid in ids]
+        with self.together():                                  # no search between the two finds neither
+            if old:
+                self.store.delete(self.collection, ids=old)
             self.store.upsert(self.collection, points)
-            done += len(batch)
-            if progress:
-                progress(done, total)
-        return total
 
     def search(self, text: str, sources: Sequence[Source], *, limit: int = 8,
                classes: Sequence[str] = ()) -> list:

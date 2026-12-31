@@ -112,11 +112,11 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - name: Run the sources' suite, and what a push asks of a remote
+      - name: Run the sources' suite, what a push asks of a remote, and what answers while an index runs
         working-directory: memory
         env:
           PYTHONPATH: tests
-        run: python -m unittest tests.test_sources tests.test_push -v
+        run: python -m unittest tests.test_sources tests.test_push tests.test_background -v
 
   # The qdrant backend against the contract suite (ADR-016 §3.5, phase 3): in memory and embedded on
   # the three systems — a folder's lock and paths differ on each —, and against a server, a service
@@ -194,7 +194,7 @@ jobs:
         working-directory: memory
         env:
           PYTHONPATH: tests
-        run: python -m unittest tests.test_service tests.test_server tests.test_project tests.test_sources tests.test_push -v
+        run: python -m unittest tests.test_service tests.test_server tests.test_project tests.test_background tests.test_sources tests.test_push -v
       # A virtual environment's python.exe starts the interpreter as another process: what a command
       # knows of the service it started is not the service's process id.
       - name: Start the service from a virtual environment, and join it

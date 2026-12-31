@@ -33,6 +33,10 @@ on:
       document_prefix:
         description: "What it reads before a document, final space included"
         default: ""
+      dropped:
+        description: "Measure only what a dropped model gives back, on the three systems"
+        type: boolean
+        default: false
       holdout:
         description: "Ask the held-out questions: to confirm a choice, never to make one"
         type: boolean
@@ -46,8 +50,43 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # What a model that leaves memory gives back differs with the system's allocator (ADR-016 §9).
+  dropped:
+    name: dropped (${{ matrix.os }})
+    if: inputs.dropped
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    defaults:
+      run:
+        shell: bash
+        working-directory: memory
+    env:
+      CORTEX_MEMORY_MODELS: ${{ github.workspace }}/.models
+      MODEL: ${{ inputs.models }}
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install the engine's dependencies
+        run: python -m pip install --disable-pip-version-check "qdrant-client==1.20.0" "fastembed==0.9.1"
+      # The first run downloads the model: the second is the one that counts.
+      - name: Load it, drop it, three times
+        run: |
+          set -o pipefail
+          python -W ignore -m cortex_memory.bench dropped --model="$MODEL" > /dev/null
+          python -W ignore -m cortex_memory.bench dropped --model="$MODEL" | tee -a "$GITHUB_STEP_SUMMARY"
+
   plan:
     name: models
+    if: ${{ !inputs.dropped }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:

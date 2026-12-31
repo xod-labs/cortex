@@ -30,7 +30,7 @@ from cortex_core.vectors import VectorStoreError
 
 from . import __version__
 from .embedders import EmbedderError
-from .engine import API_VERSION, Engine, Refused, write_json
+from .engine import API_VERSION, INDEXING, Engine, Refused, write_json
 from .settings import Settings, model_settings
 from .sources import SourceError
 from .transport import loopback
@@ -120,11 +120,10 @@ def mcp_app(engine: Engine, *, hosts: Optional[List[str]]):
             raise ToolError(str(error)) from None
 
     @server.tool(description="Search the indexed sources by meaning. `sources` names the sources to search "
-                             "in — each {id, ref, root, kind, role, alias}; `classes` is cascade, docs or both.")
+                             "in — each {id, ref, root, kind, role, alias}; `classes` is cascade, docs or both. " + INDEXING)
     async def search(query: str, sources: List[Dict[str, Any]], limit: int = 8,
                      classes: List[str] = []) -> Dict[str, Any]:     # noqa: B006 — a schema default
-        hits = await answer(lambda: engine.search(query, sources, limit=limit, classes=classes))
-        return {"hits": hits}
+        return await answer(lambda: engine.search(query, sources, limit=limit, classes=classes))
 
     @server.tool(description="The engine's version, model, and per source its points per class.")
     async def status(sources: List[Dict[str, Any]] = []) -> Dict[str, Any]:   # noqa: B006
@@ -175,10 +174,9 @@ def v1_routes(engine: Engine):
 
     async def search(request):
         data = await body_of(request)
-        hits = await anyio.to_thread.run_sync(lambda: engine.search(
+        return _json(200, await anyio.to_thread.run_sync(lambda: engine.search(
             data.get("query", ""), data.get("sources") or [], limit=data.get("limit", 8),
-            classes=data.get("classes") or []))
-        return _json(200, {"hits": hits})
+            classes=data.get("classes") or [])))
 
     async def index(request):
         data = await body_of(request)
@@ -295,8 +293,7 @@ def serve(settings: Settings, *, host: str = "127.0.0.1", port: Optional[int] = 
     def watch():
         while not server.should_exit:
             time.sleep(min(5.0, idle / 4))
-            busy = any(t.state == "running" for t in engine.tasks.values())
-            if not server_mode and not busy and time.time() - last[0] > idle:
+            if not server_mode and not engine.working and time.time() - last[0] > idle:
                 server.should_exit = True
 
     threading.Thread(target=watch, name="cortex-memory-idle", daemon=True).start()

@@ -276,7 +276,42 @@ if "serve" in sys.orig_argv:
         self.env["CORTEX_MEMORY_TESTING_DELAY"] = "0"
         data = self.status()
         self.assertIn(data["model_state"], ("loading", "ready"))
-        self.assertEqual(data["api"], 1)
+        self.assertEqual(data["api"], 2)
+
+    def test_an_older_service_is_replaced_and_a_relay_left_open_finds_the_new_one(self):
+        """An update leaves 1.11's service running, API 1, and an IDE holds its relay open."""
+        self.home.mkdir(parents=True)
+        old = "from cortex_memory import cli, client, service; client.API_VERSION = service.API_VERSION = 1; cli.main(%r)"
+        served = subprocess.Popen([sys.executable, "-c", old % ["serve"]], env=self.env, stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.DEVNULL)
+        self.addCleanup(lambda: (served.poll() is None and served.kill(), served.wait()))
+        first = wait_until(self.record)
+        self.assertEqual(first["api"], 1)
+        relay = subprocess.Popen([sys.executable, "-c", old % ["mcp"]], cwd=self.project, env=self.env, text=True,
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        self.addCleanup(lambda: (relay.kill(), relay.wait(), relay.stdin.close(), relay.stdout.close()))
+        from mcp.types import LATEST_PROTOCOL_VERSION
+
+        def say(**message):
+            relay.stdin.write(json.dumps({"jsonrpc": "2.0", **message}) + "\n")
+            relay.stdin.flush()
+
+        def ask(number):
+            say(id=number, method="tools/call", params={"name": "status", "arguments": {}})
+            while True:
+                answer = json.loads(relay.stdout.readline())
+                if answer.get("id") == number:
+                    return self.payload(answer)["instance"]
+        say(id=1, method="initialize", params={"protocolVersion": LATEST_PROTOCOL_VERSION, "capabilities": {},
+                                               "clientInfo": {"name": "test", "version": "0"}})
+        say(method="notifications/initialized")
+        self.assertEqual(ask(2), first["instance"])
+        done = self.run_cli("status", "--json")
+        self.assertIn("it is replaced", done.stderr)
+        self.assertEqual(json.loads(done.stdout)["api"], 2)
+        self.assertIsNotNone(served.wait(timeout=30))
+        self.assertNotEqual(self.record()["instance"], first["instance"])
+        self.assertEqual(ask(3), self.record()["instance"], "the relay, older, joins the new one and leaves it")
 
     def test_the_relay_joins_the_one_service(self):
         write(self.project, {"cortex-memory.toml": 'docs = "x'})          # its search says why it fails

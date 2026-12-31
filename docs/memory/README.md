@@ -158,11 +158,34 @@ and loading a model takes seconds, which the service pays once.
 - **Stopping.** The service stops after 30 minutes without a request, or on `cortex-memory stop`. An
   IDE's relay starts it again at its next call.
 - **Freshness.** Before a search, it re-reads what changed in the checkouts it is asked about, at
-  most once every 30 seconds.
+  most once every 30 seconds. An edit of a few sections is found by the search that follows it.
+- **Updating.** After an update of `cortex-memory`, the next command stops the older service that still
+  runs and starts its own. An IDE's relay joins the new one at its next call.
 - **Access.**
   - It listens on `127.0.0.1` only.
   - Every request carries the bearer token from `service.json`, a file only you can read.
   - A request with a foreign `Host`, or with any `Origin`, is refused. A web page cannot reach it.
+
+### While an index runs
+
+A search waits 5 seconds at most for what it re-reads, then answers. The index goes on in the
+background, and the service does not stop before it ends.
+
+- **A source read for the first time answers nothing until it is read whole.** The others answer
+  meanwhile: often the spec, which another project had indexed.
+- **A source already read whole keeps answering** as it was, until each changed section is written.
+- **The answer says what is missing.** `--json` and the agent's tool give `indexing` beside `hits`: one row
+  for each source being read, with whether it `answers`, the chunks `done` and their `total`, the
+  `seconds_left` at the pace so far, and the `error` of its last read when that one failed. It is empty
+  when every source was read. `search` and `status` print the same rows as `being read: …`.
+- **Small first.** Sources take turns, about two seconds each: a re-read passes before a first read, and
+  a small source before a large one. A team's rules are ready before its documentation.
+- **An index cut short** — a service stopped, a machine turned off — takes up where it was at the next
+  search or `index`. No text already written is embedded again.
+- **A drop waits.** `--drop-stale` and `--drop-source` wait 10 seconds for the sources being read, then
+  give up and drop nothing.
+- **A model still loading** is waited for 30 seconds. Past that, the search fails and names the model: the
+  first download takes minutes. `cortex-memory index` waits as long as it takes.
 
 To declare the tools in an IDE by hand, have it run `cortex-memory mcp` in the project's folder. The
 relay passes calls to the service, so the IDE never holds the index.
@@ -172,7 +195,7 @@ relay passes calls to the service, so the IDE never holds the index.
 The image runs the service for a team:
 
 ```bash
-docker run -v cortex-memory:/data --env-file memory.env -p 127.0.0.1:6390:6390 ghcr.io/xod-labs/cortex-memory:0.1
+docker run -v cortex-memory:/data --env-file memory.env -p 127.0.0.1:6390:6390 ghcr.io/xod-labs/cortex-memory:0.2
 ```
 
 `memory.env` sets both tokens:
@@ -193,7 +216,8 @@ in one request. Every holder of the read token reads every source on the server.
 3. sends only the text the server lacks.
 
 The server takes the push as a task, under a lock per source and collection. A second push answers
-`409` at once, and so does a push whose expected commit is no longer the server's.
+`409` at once, and so does a push whose expected commit is no longer the server's. A source pushed for the
+first time answers once the push ends; until then a search lists it in `indexing`.
 
 **Edge cases:**
 - **CI** fetches with `fetch-depth: 0`, so that the server's commit is in the checkout's history.
@@ -208,5 +232,5 @@ searched. Sending some layers to the server and others to the local service is #
 `xodlabs-cortex-memory` and `xodlabs-cortex-core` each carry their own semver version, separate from
 the Cortex release. The component requires `xodlabs-cortex-core>=0.1,<0.2`.
 
-The image is tagged `<component>-core<core>`, for example `0.1.0-core0.1.0`. The tag `0.1` is
+The image is tagged `<component>-core<core>`, for example `0.2.0-core0.1.2`. The tag `0.2` is
 the highest version of its line: name the whole tag to stay on one.

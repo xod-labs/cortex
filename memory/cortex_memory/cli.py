@@ -185,8 +185,25 @@ def cmd_search(settings, args) -> int:
         text = " ".join(hit["text"].split())
         echo(f"   {text[:200]}{'…' if len(text) > 200 else ''}")
     if not result["hits"]:
-        echo("no hit")
+        echo("no hit" + (" yet" if any(not row["answers"] for row in result.get("indexing", [])) else ""))
+    for line in reading_lines(result.get("indexing", [])):
+        echo(line)
     return 0
+
+
+def reading_lines(rows) -> List[str]:
+    """What is being read, for a person: whether it answers meanwhile, and how far it is."""
+    lines = []
+    for row in rows:
+        role = row["role"] + (f" @{row['alias']}" if row["alias"] else "")
+        far = "compared with the index" if row["total"] is None else f"{row['done']} of {row['total']} chunks"
+        left = row["seconds_left"]
+        if left is not None:
+            far += f", about {left} s left" if left < 90 else f", about {round(left / 60)} min left"
+        lines.append(f"being read: {row['id']}" + (f" [{role}]" if role else "") + f": {far} — " + (
+            "it answers as it was before" if row["answers"] else "it does not answer yet")
+            + (f"; its last read failed: {row['error']}" if row["error"] else ""))
+    return lines
 
 
 def _size(size: Optional[int]) -> str:
@@ -216,6 +233,8 @@ def cmd_status(settings, args) -> int:
              + (f", indexed {s['indexed_at']}" if s.get("indexed_at") else ", not indexed yet"))
         if s.get("skipped", {}).get("count"):
             echo(f"    {s['skipped']['count']} layer files skipped: {s['skipped']['why']}")
+    for line in reading_lines(data.get("indexing", [])):
+        echo(f"  {line}")
     for warning in data["warnings"]:
         echo(f"  warning: {warning}")
     return 0

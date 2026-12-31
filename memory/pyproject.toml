@@ -7,7 +7,7 @@ build-backend = "setuptools.build_meta"
 name = "xodlabs-cortex-memory"
 # Its own version, by semver, moved by the pull request that changes it (ADR-016 §3.10): the
 # release gate refuses a change to this distribution's files under a version PyPI already holds.
-version = "0.1.2"
+version = "0.2.0"
 description = "The memory engine of Cortex: a vector store, embedders, and the service an agent searches by meaning (ADR-016)."
 requires-python = ">=3.11"
 readme = "README.md"

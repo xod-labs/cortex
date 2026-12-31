@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Dict, List
 
 from .client import ClientError, connect
+from .engine import INDEXING
 from .settings import Settings
 
 
@@ -47,7 +48,7 @@ def run(settings: Settings, cwd: Path) -> int:
 
     @server.tool(description="Search this project's sources by meaning. `layers` narrows to spec, team, "
                              "service, developer or docs; `services` to services by alias; `classes` to "
-                             "cascade or docs.")
+                             "cascade or docs. " + INDEXING)
     async def search(query: str, limit: int = 8, classes: List[str] = [], layers: List[str] = [],   # noqa: B006
                      services: List[str] = []) -> Dict[str, Any]:                                  # noqa: B006
         body = {"query": query, "limit": limit, "classes": classes, "sources": sources(layers, services)}
