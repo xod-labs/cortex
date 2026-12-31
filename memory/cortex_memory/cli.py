@@ -196,6 +196,9 @@ def reading_lines(rows) -> List[str]:
     lines = []
     for row in rows:
         role = row["role"] + (f" @{row['alias']}" if row["alias"] else "")
+        if row["done"] is None:                                 # not being read: it waits for a model, or for a push
+            lines.append(f"does not answer: {row['id']}" + (f" [{role}]" if role else "") + f": {row['error']}")
+            continue
         far = "compared with the index" if row["total"] is None else f"{row['done']} of {row['total']} chunks"
         left = row["seconds_left"]
         if left is not None:
@@ -231,6 +234,9 @@ def cmd_status(settings, args) -> int:
         echo(f"  {s['id']} [{role or '—'}] {s['ref'] or 'spec'}: {s['cascade']} cascade, {s['docs']} docs"
              + (f", at {s['commit'][:12]}" if s.get("commit") else "")
              + (f", indexed {s['indexed_at']}" if s.get("indexed_at") else ", not indexed yet"))
+        if s.get("model") != data["model"] and s.get("indexed_at"):
+            echo(f"    not {'pushed' if data['mode'] == 'server' else 'read'} again since the change of model: "
+                 + (f"{s['model']} answers for it" if s.get("model") else "no model here answers for it"))
         if s.get("skipped", {}).get("count"):
             echo(f"    {s['skipped']['count']} layer files skipped: {s['skipped']['why']}")
     for line in reading_lines(data.get("indexing", [])):

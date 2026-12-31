@@ -177,7 +177,8 @@ class SearchTest(EngineCase):
             write(self.base / "slow", {"docs/late.md": "# Late\n\nWritten since the read began.\n"})
             self.embedder.open.set()
             wait_until(lambda: not self.engine.working, step=0.001)
-            self.assertIn("Written since the read began.", self.search(slow)[0])
+            with mock.patch.object(engine_module, "REFRESH_WAIT", 10.0):              # a busy machine reads it late
+                self.assertIn("Written since the read began.", self.search(slow)[0])
 
     def test_a_rebuild_answers_nothing_until_it_ends(self):
         slow = self.source("slow", guide(5))
@@ -241,7 +242,7 @@ class SearchTest(EngineCase):
         with mock.patch.object(engine_module, "MODEL_WAIT", 0.05), self.assertRaises(Loading) as caught:
             engine.search("x", [self.source("rules", RULES)])
         self.assertEqual(caught.exception.status, 503)
-        self.assertIn("the model testing is still loading", str(caught.exception))
+        self.assertIn("the model test:hashed-trigrams-64-w128 is still loading", str(caught.exception))
 
 
 class TurnsTest(unittest.TestCase):

@@ -19,8 +19,8 @@ import urllib.parse
 import uuid
 from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
-from cortex_core.vectors import (RRF_K, CollectionInfo, Filter, Hit, Point, Query, VectorStoreError,
-                                 cosine, list_depth)
+from cortex_core.vectors import (RRF_K, CollectionInfo, Filter, Hit, Point, Query, SparseVector,
+                                 VectorStoreError, cosine, list_depth)
 
 from .transport import header_secret, here, reason
 
@@ -268,6 +268,20 @@ class QdrantVectorStore:
         self._get(collection)
         for _, pid, payload in sorted(self._ids(collection, where), key=lambda item: item[1]):
             yield pid, payload
+
+    def read(self, collection: str, where: Optional[Filter] = None) -> Iterator[Point]:
+        self._get(collection)
+        offset = None
+        while True:
+            records, offset = self.client.scroll(collection, scroll_filter=self._filter(where), limit=_PAGE,
+                                                 offset=offset, with_payload=True, with_vectors=True)
+            for r in records:
+                pid, payload = self._payload(r.payload, r.id)
+                sparse = r.vector.get(SPARSE)
+                yield Point(pid, tuple(float(x) for x in r.vector[DENSE]),
+                            sparse and SparseVector(tuple(sparse.indices), tuple(float(x) for x in sparse.values)), payload)
+            if offset is None:
+                return
 
     # -- search --------------------------------------------------------------------------------
 

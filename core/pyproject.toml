@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 [project]
 # The name reserved on PyPI (#86): `cortex-core` is too close to another project there.
 name = "xodlabs-cortex-core"
-version = "0.1.2"
+version = "0.2.0"
 description = "The one implementation of the Cortex cascade in code: resolution, merge semantics, capability catalog, prompt assembly and overlay validation (ADR-007)."
 requires-python = ">=3.11"
 readme = "README.md"

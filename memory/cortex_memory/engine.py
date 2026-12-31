@@ -7,27 +7,31 @@ text only, one ref per source at one commit, recorded per collection in ``state.
 pushes as tasks under a lock (§3.4, *Pushing to a server*).
 
 A search waits a few seconds at most for the checkouts it re-reads, and a source answers once it was
-read whole — locally ``whole.json`` says which, on a server ``state.json`` (§9, 2026-12-29).
+read whole — locally ``whole.json`` says which, on a server ``state.json`` (§9, 2026-12-29). After a
+change of model, a source that the new one does not hold whole yet answers from the last collection of
+another local model that does.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import re
 import threading
 import time
 import traceback
 import uuid
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
+from itertools import zip_longest
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 from cortex_core.vectors import Filter, Match, VectorStoreError
 
 from . import __version__
-from .embedders import EmbedderError
+from .embedders import EmbedderError, external_id, local_id
 from .indexer import Indexer, Listed, MissingText, Plan, Report, collection_name
 from .settings import DEFAULT_MODEL, DEFAULT_WINDOW, SPARSE_CHOICES, TESTING_EMBEDDER, Settings
 from .sources import Source, SourceError, project_sources, spec_version_of, working_tree
@@ -43,8 +47,9 @@ MAX_LIMIT = 50
 CLASSES = ("cascade", "docs")
 KINDS = ("git", "spec", "local")
 #: What the search tool says to an agent of an answer that may lack a source.
-INDEXING = ("`indexing` lists the sources being read now: one whose `answers` is false has no hit here yet — say "
-            "so, and search again later; an empty list means that every source was read.")
+INDEXING = ("`indexing` lists the sources being read now, and those that wait for a model: one whose `answers` is "
+            "false has no hit here yet — say so, and search again later; an empty list means that every source "
+            "was read. Each hit names its `model`; scores of two models do not compare, the order does.")
 
 
 class Refused(Exception):
@@ -126,7 +131,7 @@ def build_embedder(settings: Settings):
             raise Refused("the openai-compatible embedder needs CORTEX_MEMORY_EMBEDDER_URL and "
                           "CORTEX_MEMORY_EMBEDDER_MODEL")
         embedder = OpenAICompatibleEmbedder(settings.embedder_url, settings.embedder_model,
-                                            window=settings.embedder_window or 512,
+                                            window=settings.embedder_window or DEFAULT_WINDOW,
                                             timeout=settings.embedder_timeout,
                                             query_prefix=settings.embedder_query_prefix,
                                             document_prefix=settings.embedder_document_prefix,
@@ -163,7 +168,7 @@ class LockedStore:
         def call(*args, **kwargs):
             with self._lock:
                 result = attr(*args, **kwargs)
-                return list(result) if name == "points" else result
+                return list(result) if name in ("points", "read") else result
         return call
 
 
@@ -181,15 +186,47 @@ class _Slow:
         return self._inner.embed_documents(texts)
 
 
-def describe_model(settings: Settings) -> str:
-    """The model the settings name, before it is loaded."""
+def model_id(settings: Settings) -> str:
+    """The id of the model the settings name, as its embedder will give it: known before it loads."""
     if settings.embedder == "openai-compatible":
-        return f"openai-compatible:{settings.embedder_url}/{settings.embedder_model}"
+        return external_id(settings.embedder_url, settings.embedder_model, settings.embedder_window or DEFAULT_WINDOW,
+                           settings.embedder_document_prefix)
     if settings.embedder == TESTING_EMBEDDER:
-        return "testing"
-    model = settings.embedder_model or DEFAULT_MODEL
-    window = settings.embedder_window or (DEFAULT_WINDOW if not settings.embedder_model else "")
-    return f"fastembed:{model}" + (f"@{window}" if window else "")
+        return f"test:hashed-trigrams-64-w{settings.embedder_window or 128}"
+    return local_id(settings.embedder_model or DEFAULT_MODEL, settings.embedder_window)
+
+
+def settings_of(settings: Settings, model: str) -> Optional[Settings]:
+    """The settings that load another **local** model again, from its id. ``None`` for an external one:
+    it never stands in for another, the search would go to a provider nobody chose (§9)."""
+    found = re.fullmatch(r"fastembed:(.+)@(\d+)", model)
+    if found:
+        return replace(settings, embedder="local", embedder_model=found[1], embedder_window=int(found[2]))
+    found = re.fullmatch(r"test:hashed-trigrams-64-w(\d+)", model) if settings.testing else None
+    return replace(settings, embedder=TESTING_EMBEDDER, embedder_window=int(found[1])) if found else None
+
+
+class Model:
+    """A model the service loads, or holds: once ``ready``, its indexer, or why it ``failed``."""
+
+    def __init__(self, settings: Settings):
+        self.settings = settings
+        self.id = model_id(settings)
+        self.ready = threading.Event()
+        self.failure = ""
+        self.indexer: Optional[Indexer] = None
+
+    @property
+    def collection(self) -> str:
+        return collection_name(self.id)
+
+    @property
+    def loaded(self) -> bool:
+        return self.ready.is_set() and self.indexer is not None
+
+    @property
+    def state(self) -> str:
+        return "ready" if self.loaded else f"failed: {self.failure}" if self.failure else "loading"
 
 
 def build_store(settings: Settings):
@@ -257,11 +294,10 @@ class Engine:
         self.reads = threading.Condition()                  # of the two below
         self.readings: Dict[Tuple[str, str], Reading] = {}  # the sources being read: one task at a time each
         self.failed: Dict[Tuple[str, str], str] = {}        # why the last read of a source failed
-        self.ready = threading.Event()
-        self.failure = ""
         self.store = None
-        self.indexer: Optional[Indexer] = None
-        self.model = describe_model(settings)
+        self.wanted = Model(settings)
+        self.others: Dict[str, Model] = {}      # by collection, those a source still answers from
+        self.ids: Dict[str, str] = {}           # each collection's model, as the store records it
 
     # -- life ----------------------------------------------------------------------------------
 
@@ -270,19 +306,25 @@ class Engine:
 
     def load(self) -> None:
         """Load the model, in the background: ``status`` answers meanwhile (§3.8)."""
+        self._load(self.wanted)
+
+    def _load(self, model: Model) -> None:
         def run():
             try:
-                embedder, sparse = build_embedder(self.settings)
+                embedder, sparse = build_embedder(model.settings)
                 indexer = Indexer(self.store, embedder, sparse)
-                indexer.ensure()
-                if not self.server and not self.store.count(indexer.collection):
-                    self._forget(collection=indexer.collection)            # its folder was removed by hand
-                self.indexer = indexer
-                self.model = embedder.model_id
+                if model is self.wanted:                       # another's collection is there, and stays as it is
+                    indexer.ensure()
+                    if not self.server:
+                        filled = {info.name for info in self.store.collections() if info.points}
+                        for name in set(self.holdings()) - filled:
+                            self._forget(collection=name)      # its folder was removed by hand
+                model.id = embedder.model_id
+                model.indexer = indexer
             except Exception as error:                     # the reason goes to status
-                self.failure = f"{type(error).__name__}: {error}"
+                model.failure = f"{type(error).__name__}: {error}"
             finally:
-                self.ready.set()
+                model.ready.set()
         threading.Thread(target=run, name="cortex-memory-load", daemon=True).start()
 
     def close(self) -> None:
@@ -301,17 +343,36 @@ class Engine:
     def require(self, *, background: bool = False) -> Indexer:
         """The indexer, once the model is loaded: a request waits for it a while, what runs in the
         ``background`` as long as a first download takes."""
-        if not self.ready.wait(None if background else MODEL_WAIT):
-            raise Loading(f"the model {self.model} is still loading: the first time, it is downloaded, which takes "
+        model = self.wanted
+        if not model.ready.wait(None if background else MODEL_WAIT):
+            raise Loading(f"the model {model.id} is still loading: the first time, it is downloaded, which takes "
                           "minutes — ask again once `cortex-memory status` says it is ready")
-        if self.failure or self.indexer is None:
+        if model.indexer is None:
             again = "" if self.server else "; once that is put right, `cortex-memory stop`, and the next command loads it"
-            raise EmbedderError(f"the model failed to load — {self.failure}{again}")
-        return self.indexer
+            raise EmbedderError(f"the model failed to load — {model.failure}{again}")
+        return model.indexer
 
     @property
     def collection(self) -> str:
-        return self.indexer.collection if self.indexer else ""
+        return self.wanted.collection
+
+    def _model_id(self, collection: str) -> str:
+        """The model of a collection; nothing for one the store does not hold."""
+        if collection == self.collection:
+            return self.wanted.id
+        if collection not in self.ids:
+            self.ids.update({info.name: info.model_id for info in self.store.collections()})
+        return self.ids.get(collection, "")
+
+    def _model(self, collection: str) -> Model:
+        """The model of a collection that ``_place`` gave, which starts to load when it was not."""
+        if collection == self.collection:
+            return self.wanted
+        with self.lock:
+            if collection not in self.others:
+                self.others[collection] = Model(settings_of(self.settings, self._model_id(collection)))
+                self._load(self.others[collection])
+            return self.others[collection]
 
     # -- state ---------------------------------------------------------------------------------
 
@@ -342,12 +403,35 @@ class Engine:
         return self.settings.home / "whole.json"
 
     def whole(self) -> set:
-        """The sources the current collection holds whole, by id and ref: the ones that answer."""
+        """The sources the current collection holds whole, by id and ref."""
+        return {(key[0], row["ref"]) for key, row in self.holdings().get(self.collection, {}).items()}
+
+    def _key(self, source: Source) -> Tuple[str, str]:
+        """What names a source in a request: a client knows no server's ref, which holds one a source."""
+        return source.id, "" if self.server else source.ref
+
+    def holdings(self) -> Dict[str, Dict[Tuple[str, str], dict]]:
+        """By collection, the sources it holds whole: each one's row, its ref and since when, by ``_key``."""
         if self.server:
-            return {(sid, row["ref"]) for sid, row in self.state().get(self.collection, {}).items()}
+            return {name: {(sid, ""): {**row, "at": row["indexed_at"]} for sid, row in rows.items()}
+                    for name, rows in self.state().items()}
         with self.lock:
-            rows = read_json(self.whole_file, {}).get(self.collection, [])
-        return {(row["id"], row["ref"]) for row in rows}
+            data = read_json(self.whole_file, {})
+        return {name: {(row["id"], row["ref"]): {**row, "at": row["read_at"]} for row in rows}
+                for name, rows in data.items()}
+
+    def _place(self, source: Source, holdings: Mapping[str, Mapping]) -> Tuple[Optional[Source], str]:
+        """Where a source answers from: the wanted model's collection when the source is whole there, else,
+        of the other local models', the one that was read whole last; "" when there is none (§9). With it,
+        the source as it is held: on a server, its ref is the record's, and ``None`` was never pushed."""
+        found = {name: rows[self._key(source)] for name, rows in holdings.items() if self._key(source) in rows}
+        usable = [name for name in found if settings_of(self.settings, self._model_id(name))]
+        latest = max(usable or found, key=lambda name: (found[name]["at"], name), default="")
+        name = self.collection if self.collection in found else latest
+        if self.server:
+            row = found.get(name)
+            source = row and Source(source.id, row["kind"], "", row["ref"], row.get("spec_version", ""))
+        return source, name if name == self.collection or usable else ""
 
     def _forget(self, gone=lambda key: True, *, collection: str = "") -> None:
         """Local sources that are whole no longer, in every collection or in one."""
@@ -390,18 +474,6 @@ class Engine:
 
     # -- searching -----------------------------------------------------------------------------
 
-    def _resolve(self, sources: Sequence[Mapping[str, Any]]) -> List[Tuple[Source, str, str]]:
-        resolved = []
-        for raw in sources:
-            source, role, alias = wire_source(raw)
-            if self.server:
-                found = self.held(source.id)
-                if found is None:
-                    continue                                  # not pushed: nothing to search
-                source = Source(source.id, found["kind"], "", found["ref"], found.get("spec_version", ""))
-            resolved.append((source, role, alias))
-        return resolved
-
     def _reread(self, source: Source, role: str, alias: str, docs: Optional[Sequence[str]]) -> Optional[Reading]:
         """Locally, the read of a checkout that a search needs first: the one that runs, or a new one, at
         most once every 30 seconds (§3.8). The docs roots its last ``index`` was given hold until the
@@ -429,6 +501,7 @@ class Engine:
     def _run(self, reading: Reading, work) -> None:
         """Do ``work``, the read of a source, already in ``readings``; its failure is kept, never raised."""
         try:
+            self.require(background=True)                      # before its turn: a drop does not wait for a download
             with self.turns.writing():
                 work(reading)
             self.failed.pop(reading.key, None)
@@ -459,7 +532,7 @@ class Engine:
         except SourceError as error:                           # of the project's sources, which one
             raise SourceError(f"{source.id}: {error}") from None
         if rebuild:
-            self._forget(lambda key: key == reading.key)
+            self._forget(lambda key: key == reading.key, collection=self.collection)
         reading.report = self._write(reading, plan, first)
         self._remember(project, source, role, alias, docs, reading.report)
         self._record_whole(source)
@@ -469,23 +542,23 @@ class Engine:
         rank = FIRST_READ if first else REREAD
         return self.require().write(plan, turn=lambda left: self.turns.batch((rank, left)), progress=reading.progress)
 
-    def _indexing(self, sources: Sequence[Mapping[str, Any]]) -> Tuple[List[dict], set]:
+    def _indexing(self, sources: Sequence[Tuple[Source, str, str]]) -> Tuple[Dict[Tuple[str, str], dict], dict]:
         """The sources being read among ``sources`` — every one when none is named —, and how far each is;
-        then the sources that answer, looked at second: one read whole meanwhile is among them."""
-        named = {(s.id, "" if self.server else s.ref): (role, alias)            # a client knows no server's ref
-                 for s, role, alias in map(wire_source, sources)}
+        then what the collections hold, looked at second: a source read whole meanwhile is there."""
+        named = {self._key(source): (role, alias) for source, role, alias in sources}
         with self.reads:
             readings = list(self.readings.values())
-        whole, rows = self.whole(), []
+        holdings, rows = self.holdings(), {}
         for reading in sorted(readings, key=lambda r: r.key):
-            key = (reading.source.id, "") if self.server else reading.key
+            key = self._key(reading.source)
             if named and key not in named:
                 continue
             role, alias = named.get(key, ("", ""))
-            rows.append({"id": reading.source.id, "ref": reading.source.ref, "role": role, "alias": alias,
-                         "answers": reading.key in whole, "done": reading.done, "total": reading.total,
-                         "seconds_left": reading.seconds_left, "error": self.failed.get(reading.key, "")})
-        return rows, whole
+            rows[key] = {"id": reading.source.id, "ref": reading.source.ref, "role": role, "alias": alias,
+                         "answers": bool(self._place(reading.source, holdings)[1]), "done": reading.done,
+                         "total": reading.total, "seconds_left": reading.seconds_left,
+                         "error": self.failed.get(reading.key, "")}
+        return rows, holdings
 
     def _recorded(self, source: Source) -> Optional[dict]:
         """What ``checkouts.json`` holds of a checkout: the same in every project that names it."""
@@ -527,46 +600,70 @@ class Engine:
             raise Refused(f"`class` is cascade, docs or both, not {unknown[0]!r}")
         if not sources:
             raise Refused("a search names the sources to search in")
-        deadline = time.monotonic() + REFRESH_WAIT
-        indexer = self.require()
-        deadline = max(deadline, time.monotonic() + REFRESH_LEAST)
-        resolved = self._resolve(sources)
-        given = {(raw["id"], raw.get("ref", "")): raw.get("docs") for raw in sources}
-        reads = [self._reread(source, role, alias, given.get((source.id, source.ref)))
-                 for source, role, alias in resolved]
+        began = time.monotonic()
+        wired = [wire_source(raw) for raw in sources]
+        others = self._others(wired)
+        for model in others:                                     # started with the wanted one: both load at once
+            model.ready.wait(max(0.0, began + MODEL_WAIT - time.monotonic()))
+        if not others or self.wanted.ready.wait(max(0.0, began + REFRESH_WAIT - time.monotonic())):
+            self.require()                                       # else what the others hold answers meanwhile
+        deadline = max(began + REFRESH_WAIT, time.monotonic() + REFRESH_LEAST)
+        reads = [self._reread(*row, raw.get("docs")) for row, raw in zip(wired, sources)]
         for reading in filter(None, reads):
             if reading.ended.wait(max(0.0, deadline - time.monotonic())) and reading.failure:
                 raise reading.failure
-        indexing, whole = self._indexing(sources)
-        ready = [(s, role, alias) for s, role, alias in resolved if (s.id, s.ref) in whole]
-        roles = {(s.id, s.ref): (role, alias) for s, role, alias in ready}
-        hits = indexer.search(query, [s for s, _, _ in ready], limit=limit, classes=tuple(classes)) if ready else []
+        indexing, holdings = self._indexing(wired)
+        asked: Dict[str, Dict[Tuple[str, str], Tuple[Source, str, str]]] = {}      # each source, of one collection
+        for given, role, alias in wired:
+            source, collection = self._place(given, holdings)
+            if source is None or not (collection or self.server):
+                continue                                         # never pushed, or being read: nothing to search
+            model = self._model(collection) if collection else None
+            if model and model.loaded:
+                asked.setdefault(collection, {})[source.id, source.ref] = (source, role, alias)
+                continue
+            why = (f"its model {model.id} is " + ("loading" if not model.failure else model.state) if model else
+                   "it was not pushed again since the change of model")
+            row = indexing.setdefault(self._key(given), {
+                "id": source.id, "ref": source.ref, "role": role, "alias": alias, "done": None, "total": None,
+                "seconds_left": None, "error": ""})
+            row.update(answers=False, error=row["error"] or why)
+        lists = [self._hits(self._model(name), query, asked[name], limit, tuple(classes))
+                 for name in sorted(asked, key=lambda name: (name != self.collection, name))]
+        # Cosines of two models do not compare: their lists merge by rank, the wanted model's first (§9).
+        hits = [hit for rank in zip_longest(*lists) for hit in rank if hit]
+        return {"hits": hits[:limit], "indexing": list(indexing.values())}
+
+    def _others(self, sources: Sequence[Tuple[Source, str, str]]) -> List[Model]:
+        """The models, other than the wanted one, that some of the sources answer from now: they load."""
+        holdings = self.holdings()
+        names = {self._place(source, holdings)[1] for source, _, _ in sources} - {"", self.collection}
+        return [self._model(name) for name in names]
+
+    @staticmethod
+    def _hits(model: Model, query: str, asked: Mapping[Tuple[str, str], Tuple[Source, str, str]], limit: int,
+              classes: Sequence[str]) -> List[dict]:
         found = []
-        for hit in hits:
+        for hit in model.indexer.search(query, [source for source, _, _ in asked.values()], limit=limit, classes=classes):
             p = hit.payload
-            role, alias = roles.get((p["source"], p["ref"]), ("", ""))
-            if (p["source"], p["ref"]) not in roles:
+            if (p["source"], p["ref"]) not in asked:
                 continue                  # a source and a ref of two different checkouts (§3.8)
+            _, role, alias = asked[p["source"], p["ref"]]
             found.append({
                 "text": p["text"], "source": p["source"], "role": role, "alias": alias, "path": p["path"],
                 "heading": list(p["heading"]), "class": p["class"], "spec_version": p.get("spec_version", ""),
                 "score": hit.score, "dense_score": hit.dense_score, "sparse_rank": hit.sparse_rank,
-                "sparse_score": hit.sparse_score,
+                "sparse_score": hit.sparse_score, "model": model.id,
             })
-        return {"hits": found, "indexing": indexing}
+        return found
 
     # -- status --------------------------------------------------------------------------------
-
-    @property
-    def loaded(self) -> bool:
-        return self.ready.is_set() and not self.failure and self.indexer is not None
 
     def brief(self) -> dict:
         """What joining the service asks: no call to the store, which an index holds for long."""
         return {
             "version": __version__, "api": API_VERSION, "instance": self.instance,
-            "mode": "server" if self.server else "local", "model": self.model,
-            "model_state": "ready" if self.loaded else ("failed: " + self.failure if self.failure else "loading"),
+            "mode": "server" if self.server else "local", "model": self.wanted.id, "model_state": self.wanted.state,
             "sparse": self.settings.sparse,
             "tasks": [t.view() for t in list(self.tasks.values()) if t.state == "running"],
         }
@@ -574,9 +671,10 @@ class Engine:
     def status(self, sources: Sequence[Mapping[str, Any]] = ()) -> dict:
         """Answers before the model is loaded."""
         from .qdrant_store import LOCAL_POINTS_MARK
-        loaded = self.loaded
+        loaded, wired = self.wanted.loaded, [wire_source(raw) for raw in sources]
+        indexing, holdings = self._indexing(wired)
         data: Dict[str, Any] = {**self.brief(), "collections": [], "sources": [], "warnings": [],
-                                "indexing": self._indexing(sources)[0]}
+                                "indexing": list(indexing.values())}
         home = self.settings.home
         data["disk"] = {"index": None if self.settings.qdrant_url else on_disk(home / "index"),
                         "models": on_disk(models_folder(self.settings))}
@@ -584,8 +682,9 @@ class Engine:
             data["service"] = {"pid": os.getpid(), "started": self.started, "home": str(home)}
         if self.store is None:
             return data
-        infos = self.store.collections()
-        for info in infos:
+        known = self._all_sources()
+        answering = [self._place(source, holdings)[1] for source, _, _ in known]
+        for info in self.store.collections():
             data["collections"].append({"name": info.name, "model": info.model_id, "points": info.points,
                                         "current": loaded and info.name == self.collection})
             if not self.server and info.points >= 0.9 * LOCAL_POINTS_MARK:
@@ -593,19 +692,29 @@ class Engine:
                                         f"brute force, and qdrant warns past {LOCAL_POINTS_MARK} — a server "
                                         "is the answer (CORTEX_MEMORY_URL)")
             if loaded and info.name != self.collection:
+                left = answering.count(info.name)
                 data["warnings"].append(f"{info.name} is another model's: " + (
-                    "drop it on the qdrant server once no machine uses it" if self.settings.qdrant_url
+                    f"{left} source{'s' * (left > 1)} still answer{'s' * (left < 2)} from it, not "
+                    f"{'pushed' if self.server else 'read'} again since the change of model" if left
+                    else "drop it on the qdrant server once no machine uses it" if self.settings.qdrant_url
+                    else "nothing reads it any more" if self.server
                     else "`cortex-memory index --drop-stale` drops it"))
+        data["warnings"] += [f"{model.id} did not load, and the sources that only it holds do not answer — "
+                             f"{model.failure}" for model in list(self.others.values()) if model.failure]
         if not loaded:
             return data
-        wanted = self._resolve(sources) if sources else self._all_sources()
-        state = self.state().get(self.collection, {}) if self.server else {}
-        for source, role, alias in wanted:
-            row = {"id": source.id, "ref": source.ref, "role": role, "alias": alias}
+        for given, role, alias in wired or known:
+            source, collection = self._place(given, holdings)
+            if source is None:
+                continue                                         # never pushed
+            row = {"id": source.id, "ref": source.ref, "role": role, "alias": alias,
+                   "model": self._model_id(collection) if collection else ""}         # the one that answers
             for cls in CLASSES:
-                row[cls] = self.store.count(self.collection, Filter((
+                row[cls] = self.store.count(collection or self.collection, Filter((
                     Match("source", source.id), Match("ref", source.ref), Match("class", cls))))
-            found = state.get(source.id) if self.server else self._recorded(source)
+            records = [rows[self._key(source)] for name, rows in holdings.items()
+                       if self._key(source) in rows and collection in ("", name)]          # with no answer, the last push
+            found = max(records, key=lambda row: row["at"], default=None) if self.server else self._recorded(source)
             if found:                                          # else: named here, and never read yet
                 row.update({k: found[k] for k in ("commit", "indexed_at", "skipped") if k in found})
             data["sources"].append(row)
@@ -613,8 +722,7 @@ class Engine:
 
     def _all_sources(self) -> List[Tuple[Source, str, str]]:
         if self.server:
-            return [(Source(i, r["kind"], "", r["ref"], r.get("spec_version", "")), "", "")
-                    for i, r in sorted(self.state().get(self.collection, {}).items())]
+            return [(Source(i, "git", "", ""), "", "") for i in sorted({i for rows in self.state().values() for i in rows})]
         seen = {}
         for project in self.state().values():
             for raw in project["sources"]:
@@ -742,6 +850,7 @@ class Engine:
                 if info.name != indexer.collection and not shared:
                     self.store.drop_collection(info.name)
                     self._forget(collection=info.name)
+                    self.others.pop(info.name, None)
                     dropped["collections"].append(info.name)
             write_json(self.state_file, data)
             self._forget(lambda key: not live.get(key, False))

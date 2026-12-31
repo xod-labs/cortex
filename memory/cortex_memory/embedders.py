@@ -145,6 +145,18 @@ def _register(spec: ModelSpec) -> str:
     return name
 
 
+def local_id(model: str, window: int = 0) -> str:
+    """A local model's id, at a window or at its own, known before it loads."""
+    window = window or (MODELS[model].trained if model in MODELS else 0)
+    return f"fastembed:{model}" + (f"@{window}" if window else "")
+
+
+def external_id(url: str, model: str, window: int, document_prefix: str = "") -> str:
+    parsed = urllib.parse.urlsplit(url)
+    named = f"openai-compatible:{parsed.netloc}{parsed.path.rstrip('/')}/{model}@{window}"
+    return named + ("+" + hashlib.sha256(document_prefix.encode("utf-8")).hexdigest()[:8] if document_prefix else "")
+
+
 class FastEmbedDense:
     """A dense fastembed model, on the CPU, its window a parameter (§3.4, §3.9)."""
 
@@ -162,7 +174,7 @@ class FastEmbedDense:
             raise EmbedderError("the local embedder needs fastembed: install xodlabs-cortex-memory") from error
         self.spec = spec
         self.window = window
-        self.model_id = f"fastembed:{model}@{window}"
+        self.model_id = local_id(model, window)
         named, extra = model, {}
         if spec.repo:
             named = _register(spec)
@@ -297,9 +309,7 @@ class OpenAICompatibleEmbedder:
         self.reserved = window // 4 + self.count(document_prefix)
         if self.reserved >= window:
             raise EmbedderError(f"the documents' prefix leaves no room for text in a window of {window} tokens")
-        self.model_id = f"openai-compatible:{parsed.netloc}{parsed.path.rstrip('/')}/{model}@{window}"
-        if document_prefix:
-            self.model_id += "+" + hashlib.sha256(document_prefix.encode("utf-8")).hexdigest()[:8]
+        self.model_id = external_id(url, model, window, document_prefix)
         self._dimension: Optional[int] = None
 
     @property

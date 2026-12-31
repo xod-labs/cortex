@@ -2,7 +2,7 @@
 
 A ``VectorStore`` keeps points — a dense vector, an optional sparse one, a JSON payload — and
 searches them; an ``Embedder`` turns text into dense vectors, a ``SparseEncoder`` into sparse ones.
-They stay at the common denominator of vector stores: upsert, search, delete, count, list, and a
+They stay at the common denominator of vector stores: upsert, search, delete, count, list, read, and a
 filter of equalities. What only some backends do sits behind ``capabilities``.
 
 ``InMemoryVectorStore`` is the specification in code: pure Python, brute-force cosine, hybrid
@@ -157,6 +157,9 @@ class VectorStore(Protocol):
     def delete(self, collection: str, *, ids: Sequence[str] = (), where: Optional[Filter] = None) -> int: ...
     def count(self, collection: str, where: Optional[Filter] = None) -> int: ...
     def points(self, collection: str, where: Optional[Filter] = None) -> Iterator[Tuple[str, Mapping[str, Any]]]: ...
+    # Whole points, as `upsert` takes them, in no promised order: another store is filled with no embedding.
+    # A dense vector keeps its direction, all that a cosine reads; an empty sparse one may come back as None.
+    def read(self, collection: str, where: Optional[Filter] = None) -> Iterator[Point]: ...
     def collections(self) -> List[CollectionInfo]: ...
     def drop_collection(self, name: str) -> None: ...
 
@@ -254,6 +257,9 @@ class InMemoryVectorStore:
     def points(self, collection: str, where: Optional[Filter] = None) -> Iterator[Tuple[str, Mapping[str, Any]]]:
         for p in self._selected(self._get(collection), where):
             yield p.id, p.payload
+
+    def read(self, collection: str, where: Optional[Filter] = None) -> Iterator[Point]:
+        yield from self._selected(self._get(collection), where)
 
     # -- search --------------------------------------------------------------------------------
 

@@ -127,6 +127,12 @@ cortex-memory index
 
 - **Set the variable where every command reads it**, your IDE included: the service takes the settings
   of the command that starts it. A command whose settings differ from the running service's says so.
+- **The previous model answers meanwhile.** Each source moves to the new model once it is whole there.
+  Until then, the local model that last read it whole answers for it, with the text it held then: an edit
+  made since is found once the source has moved. Each hit names its `model`, `status` the one that answers
+  for each source. Both models are in memory for that time.
+- **An external model never answers in place of another.** Coming from one, a source answers nothing until
+  the new model holds it.
 - **Going back is quick.** Each model, at each window, has its own collection, and the previous one is
   kept: `cortex-memory index` then embeds only what changed since. Once your choice is made,
   `cortex-memory index --drop-stale` removes the others — but on a qdrant server, where another
@@ -177,7 +183,9 @@ background, and the service does not stop before it ends.
 - **The answer says what is missing.** `--json` and the agent's tool give `indexing` beside `hits`: one row
   for each source being read, with whether it `answers`, the chunks `done` and their `total`, the
   `seconds_left` at the pace so far, and the `error` of its last read when that one failed. It is empty
-  when every source was read. `search` and `status` print the same rows as `being read: …`.
+  when every source was read. `search` and `status` print the same rows as `being read: …`. A source that
+  is not being read and does not answer has a row too, with no `done` and the reason as its `error`: its
+  model is loading, or it was not pushed since a change of model.
 - **Small first.** Sources take turns, about two seconds each: a re-read passes before a first read, and
   a small source before a large one. A team's rules are ready before its documentation.
 - **An index cut short** — a service stopped, a machine turned off — takes up where it was at the next
@@ -223,6 +231,8 @@ first time answers once the push ends; until then a search lists it in `indexing
 - **CI** fetches with `fetch-depth: 0`, so that the server's commit is in the checkout's history.
 - **After a force-push**, run `cortex-memory index --drop-source <id>`, then push again.
 - **A local source** is never pushed: the developer's own files, or a repository without a remote.
+- **After a change of the server's model**, each source moves at its next push. The previous local model
+  answers for it until then, and `status` names the sources not pushed again.
 
 With `CORTEX_MEMORY_URL` set, a developer searches the server alone. Their own files are then not
 searched. Sending some layers to the server and others to the local service is #431's.
@@ -230,7 +240,7 @@ searched. Sending some layers to the server and others to the local service is #
 ## Versions
 
 `xodlabs-cortex-memory` and `xodlabs-cortex-core` each carry their own semver version, separate from
-the Cortex release. The component requires `xodlabs-cortex-core>=0.1,<0.2`.
+the Cortex release. The component requires `xodlabs-cortex-core>=0.2,<0.3`.
 
-The image is tagged `<component>-core<core>`, for example `0.2.0-core0.1.2`. The tag `0.2` is
+The image is tagged `<component>-core<core>`, for example `0.2.0-core0.2.0`. The tag `0.2` is
 the highest version of its line: name the whole tag to stay on one.

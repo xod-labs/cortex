@@ -14,7 +14,7 @@ readme = "README.md"
 license = "Apache-2.0"
 dependencies = [
     # Below 1.0.0 a minor marks a break: the core's minor is pinned.
-    "xodlabs-cortex-core>=0.1,<0.2",
+    "xodlabs-cortex-core>=0.2,<0.3",
     "qdrant-client>=1.20.0",
     # A minor of fastembed may load or pool a model otherwise, and move its vectors.
     "fastembed>=0.9.1,<0.10",
