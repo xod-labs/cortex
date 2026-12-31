@@ -567,3 +567,8 @@ The repository was deleted after the run.
 - **A stack's pull requests run no macOS job either.** The pull request into `main` or a line's branch runs them all. The push to `release/**` runs them too, but not for every merge: when a stack is merged within minutes, GitHub cancels the runs that wait, and the one left compares with the last merge alone. `cli tests`, `core tests` and `memory tests` can be run by hand on any branch, and are, on the integration branch, once a stack is merged.
 - **A group's runs end when the next group starts.** Two attempts of one pull request share a ref, so the second waited for what the first had left running.
 - **The release that ships this changes `binary.yml`**: by §3.7, it publishes a release candidate first.
+
+### 1.12.0 — `memory tests` is required (2026-12-30)
+
+- **§3.10, the required checks** ([#459](https://github.com/xod-labs/cortex/issues/459)). `memory tests` joins them: its summary job was already written as the others are, and a pull request whose memory suite failed could still merge. It replaces what 1.11.1's amendment says of it. Its macOS jobs stay out of the merge group, as the others' do.
+- **The setting is applied after the release that holds it**, by `bin/setup-release.sh`. Until then, `--check` reports the difference. A line's branch cut before the workflow existed would wait for a check that GitHub never starts: none is open today.
