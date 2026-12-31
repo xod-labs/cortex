@@ -30,8 +30,8 @@ from cortex_core.vectors import VectorStoreError
 
 from . import __version__
 from .embedders import EmbedderError
-from .engine import API_VERSION, Engine, Refused, write_json
-from .settings import Settings, model_settings
+from .engine import API_VERSION, INDEXING, Engine, Refused, write_json
+from .settings import Settings, shared_settings
 from .sources import SourceError
 from .transport import loopback
 
@@ -120,11 +120,10 @@ def mcp_app(engine: Engine, *, hosts: Optional[List[str]]):
             raise ToolError(str(error)) from None
 
     @server.tool(description="Search the indexed sources by meaning. `sources` names the sources to search "
-                             "in — each {id, ref, root, kind, role, alias}; `classes` is cascade, docs or both.")
+                             "in — each {id, ref, root, kind, role, alias}; `classes` is cascade, docs or both. " + INDEXING)
     async def search(query: str, sources: List[Dict[str, Any]], limit: int = 8,
                      classes: List[str] = []) -> Dict[str, Any]:     # noqa: B006 — a schema default
-        hits = await answer(lambda: engine.search(query, sources, limit=limit, classes=classes))
-        return {"hits": hits}
+        return await answer(lambda: engine.search(query, sources, limit=limit, classes=classes))
 
     @server.tool(description="The engine's version, model, and per source its points per class.")
     async def status(sources: List[Dict[str, Any]] = []) -> Dict[str, Any]:   # noqa: B006
@@ -171,19 +170,19 @@ def v1_routes(engine: Engine):
         if request.query_params.get("brief"):                 # here, not in a thread: searches may hold them all
             return _json(200, engine.brief())
         data = await body_of(request) if request.method == "POST" else {}
-        return _json(200, await anyio.to_thread.run_sync(lambda: engine.status(data.get("sources") or [])))
+        return _json(200, await anyio.to_thread.run_sync(
+            lambda: engine.status(data.get("sources") or [], model=data.get("model"))))
 
     async def search(request):
         data = await body_of(request)
-        hits = await anyio.to_thread.run_sync(lambda: engine.search(
+        return _json(200, await anyio.to_thread.run_sync(lambda: engine.search(
             data.get("query", ""), data.get("sources") or [], limit=data.get("limit", 8),
-            classes=data.get("classes") or []))
-        return _json(200, {"hits": hits})
+            classes=data.get("classes") or [], model=data.get("model"))))
 
     async def index(request):
         data = await body_of(request)
         task = engine.index_local(str(data.get("project", "")), data.get("sources") or [],
-                                  docs=data.get("docs"), rebuild=bool(data.get("rebuild")))
+                                  docs=data.get("docs"), rebuild=bool(data.get("rebuild")), model=data.get("model"))
         return _json(202, task.view())
 
     async def sections(request):
@@ -203,7 +202,8 @@ def v1_routes(engine: Engine):
         return _json(200, await anyio.to_thread.run_sync(lambda: engine.drop_source(str(data.get("source", "")))))
 
     async def drop_stale(request):
-        return _json(200, await anyio.to_thread.run_sync(engine.drop_stale))
+        data = await body_of(request)
+        return _json(200, await anyio.to_thread.run_sync(lambda: engine.drop_stale(model=data.get("model"))))
 
     return [
         Route("/v1/status", handler(status), methods=["GET", "POST"]),
@@ -289,14 +289,13 @@ def serve(settings: Settings, *, host: str = "127.0.0.1", port: Optional[int] = 
     if not server_mode:
         write_json(record, {"pid": os.getpid(), "port": bound, "token": token, "instance": engine.instance,
                             "version": __version__, "api": API_VERSION,
-                            "settings": model_settings(settings)}, mode=0o600)
+                            "shared": shared_settings(settings)}, mode=0o600)
     engine.load()
 
     def watch():
         while not server.should_exit:
             time.sleep(min(5.0, idle / 4))
-            busy = any(t.state == "running" for t in engine.tasks.values())
-            if not server_mode and not busy and time.time() - last[0] > idle:
+            if not server_mode and not engine.working and time.time() - last[0] > idle:
                 server.should_exit = True
 
     threading.Thread(target=watch, name="cortex-memory-idle", daemon=True).start()

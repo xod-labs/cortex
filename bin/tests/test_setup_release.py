@@ -283,7 +283,7 @@ class SetupReleaseTests(unittest.TestCase):
                     self.assertNotRegex(text, r"(?m)^[\"']?defaults[\"']?\s*:")
                     self.assertEqual(re.sub(r"(?m)^    (name|needs): .*\n", "", job).rstrip(), SUMMARY)
                     self.assertEqual(set(re.findall(r"[A-Za-z0-9_-]+", key(job, "needs"))), others)
-        self.assertEqual(summaries, {"builds", "cli tests", "core tests", "repo checks", "runtime tests"})
+        self.assertEqual(summaries, {"builds", "cli tests", "core tests", "memory tests", "repo checks", "runtime tests"})
 
     @unittest.skipUnless(shutil.which("bash") and shutil.which("jq"), "bash and jq, which GitHub's Ubuntu runners have")
     def test_a_summary_passes_on_success_and_skipped_only(self):

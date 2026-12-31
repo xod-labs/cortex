@@ -15,12 +15,13 @@ reader sees.
 from __future__ import annotations
 
 import json
+import time
 import urllib.parse
 import uuid
 from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
-from cortex_core.vectors import (RRF_K, CollectionInfo, Filter, Hit, Point, Query, VectorStoreError,
-                                 cosine, list_depth)
+from cortex_core.vectors import (RRF_K, CollectionInfo, Filter, Hit, Point, Query, SparseVector,
+                                 VectorStoreError, cosine, list_depth)
 
 from .transport import header_secret, here, reason
 
@@ -33,6 +34,8 @@ LOCAL_POINTS_MARK = 20_000
 INDEXED_FIELDS = ("kind", "source", "ref", "class")
 _NAMESPACE = uuid.UUID("5d0c4f3e-8a43-5c1b-9a7e-0c0e1d016016")
 _PAGE = 256
+#: A server lists a collection that is being made before it can read it, and answers 500 meanwhile.
+BORN = 10.0
 
 
 def _models():
@@ -66,7 +69,9 @@ class _Client:
         try:
             return work(*args, **kwargs)
         except Exception as error:
-            raise VectorStoreError(f"{self._where}: {what} failed — {self._why(error)}") from None
+            failed = VectorStoreError(f"{self._where}: {what} failed — {self._why(error)}")
+            failed.status = getattr(error, "status_code", None)
+            raise failed from None
 
     def _why(self, error: Exception) -> str:
         if not self._server:
@@ -126,7 +131,15 @@ class QdrantVectorStore:
         """What a collection records, and the payload fields it indexes; ``None`` when there is none."""
         if not self.client.collection_exists(name):
             return None
-        info = self.client.get_collection(name)
+        until = time.monotonic() + BORN
+        while True:
+            try:
+                info = self.client.get_collection(name)
+                break
+            except VectorStoreError as error:
+                if getattr(error, "status", None) != 500 or time.monotonic() > until:
+                    raise
+            time.sleep(0.05)
         meta = info.config.metadata or {}
         if "model_id" not in meta:
             raise VectorStoreError(f"collection {name!r} was not made by Cortex: it records no model")
@@ -157,11 +170,17 @@ class QdrantVectorStore:
             self._shape[name] = (dimension, sparse)
             return
         m = _models()
-        self.client.create_collection(
-            name,
-            vectors_config={DENSE: m.VectorParams(size=dimension, distance=m.Distance.COSINE)},
-            sparse_vectors_config={SPARSE: m.SparseVectorParams(modifier=m.Modifier.IDF)} if sparse else None,
-            metadata={"model_id": model_id, "dimension": dimension, "sparse": sparse})
+        try:
+            self.client.create_collection(
+                name,
+                vectors_config={DENSE: m.VectorParams(size=dimension, distance=m.Distance.COSINE)},
+                sparse_vectors_config={SPARSE: m.SparseVectorParams(modifier=m.Modifier.IDF)} if sparse else None,
+                metadata={"model_id": model_id, "dimension": dimension, "sparse": sparse})
+        except VectorStoreError as error:
+            if getattr(error, "status", None) != 409:
+                raise
+            self.ensure_collection(name, model_id=model_id, dimension=dimension, sparse=sparse)
+            return                                       # another process made it meanwhile: as any that exists
         self._index(name, {}, wait=True)
         self._shape[name] = (dimension, sparse)
 
@@ -268,6 +287,20 @@ class QdrantVectorStore:
         self._get(collection)
         for _, pid, payload in sorted(self._ids(collection, where), key=lambda item: item[1]):
             yield pid, payload
+
+    def read(self, collection: str, where: Optional[Filter] = None) -> Iterator[Point]:
+        self._get(collection)
+        offset = None
+        while True:
+            records, offset = self.client.scroll(collection, scroll_filter=self._filter(where), limit=_PAGE,
+                                                 offset=offset, with_payload=True, with_vectors=True)
+            for r in records:
+                pid, payload = self._payload(r.payload, r.id)
+                sparse = r.vector.get(SPARSE)
+                yield Point(pid, tuple(float(x) for x in r.vector[DENSE]),
+                            sparse and SparseVector(tuple(sparse.indices), tuple(float(x) for x in sparse.values)), payload)
+            if offset is None:
+                return
 
     # -- search --------------------------------------------------------------------------------
 

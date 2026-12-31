@@ -28,7 +28,8 @@ capabilities/
 │   └── ...
 ├── frameworks/
 │   ├── symfony.md            # Symfony best practices
-│   ├── vue.md                # Vue / Nuxt best practices
+│   ├── vue.md                # Vue best practices
+│   ├── nuxt.md               # Nuxt full-stack best practices
 │   ├── starlight.md          # Starlight documentation sites
 │   └── ...
 ├── infrastructure/

@@ -47,8 +47,8 @@ from typing import Any, Callable, Dict, List, Optional, Sequence
 
 # The summary jobs of the workflows that gate a pull request into the default branch, and the
 # checks of the cycle itself. A matrix job's name is never one of them (§3.10).
-DEFAULT_CHECKS = ("actions tests", "builds", "cli tests", "commit messages", "core tests", "release gate",
-                  "repo checks", "runtime tests")
+DEFAULT_CHECKS = ("actions tests", "builds", "cli tests", "commit messages", "core tests", "memory tests",
+                  "release gate", "repo checks", "runtime tests")
 GITHUB_ACTIONS = 15368   # the app that reports a workflow's checks: a status posted by anyone else is not one
 RULESET = "release cycle"
 QUEUE_RULESET = "release cycle: merge queue"

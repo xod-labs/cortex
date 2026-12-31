@@ -12,8 +12,8 @@ from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
-from support import (command, environ, free_port, git, repository, request, requires_service, stop,  # noqa: F401
-                     wait_until, with_remote, write)
+from support import (command, environ, free_port, git, repository, request, requires_service, wait_until, with_remote,
+                     write)
 
 READ, INDEX = "read-token-0123456789", "index-token-0123456789"
 SOURCE = "example.test/team/repo"
@@ -44,7 +44,7 @@ class ServerTest(unittest.TestCase):
 
     def tearDown(self):
         if self.proc and self.proc.poll() is None:
-            stop(self.proc.pid)
+            self.proc.terminate()                  # waited for here: a child that ended still has its number
             self.proc.wait(timeout=30)
         self.tmp.cleanup()
 
@@ -387,6 +387,11 @@ class LongPushTest(ServerTest):
         status, data = request(self.url + "/v1/push", method="POST", body=self.body(), token=INDEX)
         self.assertEqual(status, 409, data)
         self.assertIn("running", data["error"])
+        body = {"query": "topic", "sources": [{"id": SOURCE, "ref": "local:x", "role": "team"}, {"id": "other"}]}
+        row, = wait_until(lambda: [r for r in request(self.url + "/v1/search", method="POST", token=READ, body=body)[1]["indexing"]
+                                   if r["done"]])
+        self.assertEqual((row["id"], row["ref"], row["role"], row["answers"]), (SOURCE, "main", "team", False))
+        self.assertGreater(row["total"], row["done"])
         asked = time.time()
         status, data = request(self.url + "/v1/drop", method="POST", body={"source": SOURCE}, token=INDEX)
         self.assertEqual(status, 409, data)

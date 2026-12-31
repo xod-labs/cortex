@@ -471,3 +471,109 @@ The first review pass on the five pull requests found the text above silent, or 
 ### 2026-12-29 — one name is reserved, not two
 
 - **`xodlabs-cortex-memory` has no placeholder** (§3.10), on PyPI or on TestPyPI ([#449](https://github.com/xod-labs/cortex/issues/449)). An index refuses a second *pending* publisher that names the same repository, workflow and environment, even for another project, and both distributions are published by `memory-publish.yml` from the environment `pypi`. So `xodlabs-cortex-core` alone exists beforehand, by #86 on PyPI and by a placeholder uploaded by hand on TestPyPI, and holds the publisher in its settings; `xodlabs-cortex-memory` has the pending one, and its first publication creates it. Until that day the name is not reserved: whoever takes it first has it, and the publication fails. 1.11.0 was published this way. The steps, in their order, are in [the publishing page](../memory/publishing.md).
+
+### 2026-12-29 — a search does not wait for an index (for 1.12.0)
+
+The maintainer decided that day that the two points of 2026-12-27 — *changing model, and what is left open* — ship first and alone, in 1.12.0. The entry they were joined to, #431, follows in 1.13.0 ([ADR-017](ADR-017-memory-entry.md)). On 2026-12-30 they added a third: several models at once. How they work is written here, and the points its review raised were arbitrated the same day: the maintainer accepted this text on 2026-12-30. The release carries no record of its own: its size sheet is in its first pull request ([§10.1](../process/adr-implementation.md#101-the-size)).
+
+§7's numbers move: #431 is 1.13.0; what the models are used for and cost, [#467](https://github.com/xod-labs/cortex/issues/467), 1.14.0; #39, 1.15.0 and 1.17.0; #430, 1.16.0.
+
+- **A search waits 5 seconds at most for a re-read** (§3.8). It still re-reads a checkout at most once every 30 seconds, now as a task: an edit of a few sections is found by the search that follows it, as today, and past 5 seconds the search answers with what the index held. The task goes on; another search joins it and starts none.
+- **An index gives way.** Today one lock is held for a whole source, and a batch of 64 chunks takes about 11 seconds at six chunks a second: an edit would wait for whatever is being indexed. The lock is now taken batch by batch, and a batch is cut to about 2 seconds at the pace measured; a section larger than that stays whole. Between two batches, a re-read passes before a first read, and a small source before a large one. One task at a time writes a source, and a drop still waits for it to end.
+- **A source read for the first time answers nothing until it is read whole**, decided by the maintainer on 2026-12-30. A source half read would answer as if the rest did not exist. The sources already read whole answer meanwhile — the spec, often, which another project had indexed. With none of them ready, the search says that the index is under way, and returns no hit. This replaces the BM25 alone that #431 had planned. BM25 over a source read whole, quick to build, was weighed again and set aside: a question in French finds little in a spec in English.
+- **Each source answers from the last collection that holds it whole.** The service records, for each source, ref and collection, when it was read whole. A search takes, source by source, the collection of the model it wants when the source is whole there; else, among the other local models', the one that was read whole last; else nothing. Lists of different models merge by rank: their cosines do not compare. So a source nobody pushes again, or that cannot be read, holds back no other.
+- **An external model never stands in for another.** The search would go to a provider the project did not choose.
+- **The answer says what is missing, and how far it is.** Beside `hits`, `indexing` lists each source being read, whether it answers meanwhile, its chunks done and their total, and the time left at the pace so far, once known. It is empty when everything was read. `status` gives the same, and `cortex-memory status` shows it to a person. A team's rules, a small source, are ready before its documentation.
+- **A changed section keeps its old text until the new one is written.** Today an index deletes every changed section, then embeds. The deletion moves into the batch that replaces it, just before the write: a run cut short leaves a section missing, which the next one adds, never one that is half old. A section gone from the source, or renamed, has no batch to replace it: it is deleted last, once the rest is written.
+- **Several models serve side by side.** Decided by the maintainer on 2026-12-30: the developer chooses a model project by project, and a server the model of what it holds.
+  - Locally, a call names its model, and the service loads it on demand: one collection per model, as today. A call that names none, as a 1.11 client's, gets the service's settings. A command whose settings differ from the service's no longer asks for a `stop`. A source that two projects read with two models — the spec — is embedded once for each.
+  - For an external model, the call carries all it takes: address, model, window, prefixes, timeout and key. The service inherits the environment of whichever command started it, where a key is found by chance. The key travels on the loopback alone, behind `service.json`'s token; it is kept in memory, and written in no file, no log and no answer. The caller reads it from its variable, or from the file `CORTEX_MEMORY_EMBEDDER_KEY_FILE` names, as a token's: §3.6 allowed the variable alone, which an application started from a desktop often does not see.
+  - On a server, `CORTEX_MEMORY_SOURCE_MODELS` names a file that gives a source its model; the others take the server's default. A client still chooses none (§3.6).
+  - A model unused for 10 minutes leaves memory. Its embedded store closes with it: each model now has its own folder in `index/`, since qdrant loads every collection of a folder it opens — the cost left open on 2026-12-27. The folder of 1.11 is copied into them once, by the `read` below, with no embedding. Each copy is written beside, and renamed once complete: one cut short is started again. The old folder goes once every copy is in place and opens. A server's sources are whole as `state.json` records them, per collection. `checkouts.json` does not name the collection: locally, a source counts as whole once re-read, which compares hashes and embeds only what is missing.
+  - Neither onnxruntime nor the allocator promises to return what a model took: phase 1 measures it first. If a process that drops a model keeps more than 20% of what loading it added, each model runs in a process of its own, which gives everything back when it ends.
+  - Cortex sets no limit: what several models weigh together is the machine's to bear. `status` names those in memory.
+- **A change of model** follows from the rule above: each source moves to the new model once it is whole there, and the previous one answers for it until then. Both are in memory meanwhile. The previous collection is not updated: a text edited since the change is found as it was. Each hit names its model.
+- **On a server, pushes fill the new collection.** `status` names the sources not pushed again since the change.
+- **A model still loading** is waited for 30 seconds, then the search is answered `503`, with the model's name and the reason: a first download takes longer than a client waits.
+- **A client replaces an older local service.** The API version becomes 2. Joining checks no version today, so a service of 1.11 still running after an update would ignore the model a call names, and answer with its own. The client now stops an older one and starts its own, under the lock of §3.8; it never replaces a newer one. A 1.11 relay an IDE holds open joins the new service at its next call, which it still answers.
+- **`VectorStore.read(collection, where)`** yields whole points, as `upsert` takes them; `points` does not change. Filling another store is one written from the other, with no embedding. What is kept of a dense vector is its direction, all that a cosine reads: qdrant normalises what it stores.
+- **No command copies a store.** A developer's index holds texts that never leave the machine (§3.4), and a copy to a team's server would send them. A command comes with a second backend, if one does.
+- **Versions** (§3.10): `xodlabs-cortex-core` 0.2.0, which gains a method, and `xodlabs-cortex-memory` 0.2.0, which requires it.
+
+Three phases, with [#459](https://github.com/xod-labs/cortex/issues/459) and [#461](https://github.com/xod-labs/cortex/issues/461) beside them. One release is planned. At the end of phase 1, the maintainer looks at what is left of the 60 commits, and decides whether the other two ship with it or after it.
+
+1. **The index in the background.**
+   - with the default model and an index that takes minutes, a first search answers in 10 seconds, with the hits of the sources read whole and none of the others, and gives the progress of those; the same search afterwards finds what a finished index finds
+   - an index killed midway, then run again, leaves the store an uninterrupted one leaves
+   - a one-section edit is found by the next search, as in 1.11.1, also while another source is being indexed
+   - after an update, a command replaces the 1.11 service that runs, and a 1.11 relay left open answers its next call
+   - what a dropped model gives back is measured on the three systems, before phase 3 is written
+2. **The vectors read back, and the previous model.**
+   - from a change of model to the end of the index, each source is answered by the previous model, then by the new one, never by both
+   - on a server, a source not pushed again is answered by the previous model, and holds back none of the others
+   - no external model is asked in place of another: a listening test endpoint receives nothing
+   - the contract suite writes one store from another's `read`, and both rank the same hits for the same queries
+3. **Several models side by side.**
+   - two projects with two models are searched in turn, with no `stop`, and each finds what it finds alone
+   - an index of 1.11 is served after the update with no text embedded again, and a copy killed midway loses nothing
+   - an external model's key given by a call is in no file, no log and no answer
+   - a model unused for 10 minutes gives back at least 80% of the memory that loading it added, on the three systems
+
+### 2026-12-30 — phase 1 of 1.12.0, as written
+
+The text above was silent on the points below.
+
+- **A chunk's payload says how many chunks its section has**, `chunks` (§3.4). An embedded store writes point by point: killed inside a section, it kept the section's hash with some of its chunks, and the next index took it for whole. A section that lacks some is now written again. What 1.11 wrote carries no count, and is trusted as before.
+- **Locally, `whole.json` records which sources were read whole**, by collection, beside `checkouts.json`. A drop or a rebuild takes a source off it, and so does an empty collection, as when `index/` was removed by hand. On a server, `state.json` says it already.
+- **The five seconds count from the request**, the model's loading included, with one second at least left to the re-reads: a service that starts answers a first search in time too.
+- **A checkout is dated by the start of its read**, no longer by its end: an edit made during a long one is found by the search that follows it.
+- **A source that cannot be read still refuses the search that names it** (2026-12-28), when it fails within the wait. A read that fails later is told by the `error` of its row.
+- **`index` reads its sources side by side**, in the turns of a search's, and never joins a read already running: it waits for it, then reads again, since a file may have changed meanwhile.
+- **Every request waits 30 seconds at most for the model**, a push's too; only what runs in the background waits longer.
+- **What a dropped model gives back, measured.** The default model loaded, a batch of 64 texts embedded, the model dropped, three times over, on GitHub's runners (`python -m cortex_memory.bench dropped`; by hand, the `memory-bench` workflow with `dropped`):
+
+  | System | Loading and embedding add | Kept once dropped | Kept once the allocator is asked for its free pages |
+  |---|---|---|---|
+  | Linux, x86-64 | 2.1 GB | 25% | 1% |
+  | macOS, arm64 | 1.8 to 2.0 GB | 33 to 39% | 17 to 24% |
+  | Windows, x86-64 | 1.7 GB | 1% | cannot be asked |
+
+  macOS passes the 20% set above, even when asked. In phase 3, each model therefore runs in a process of its own.
+
+### 2026-12-30 — phase 2 of 1.12.0, as written
+
+- **A model's id is known before it loads**, from the settings: its collection too, and so which sources it already holds.
+- **The previous model answers while the new one loads.** The 30 seconds, then `503`, are for a search that nothing else can answer. A new model that failed to load refuses the search, with its reason: answering with the old one would hide it.
+- **The previous model loads at the first search that needs it**, which waits for it 30 seconds, as for any model: started cold, a service loads both at once. Past them, its sources do not answer that time: each has a row in `indexing`, with `answers` false, no `done`, and the reason as its `error`. One that cannot load holds back no other source, and `status` warns of it.
+- **A source that only an external model holds** has such a row on a server, until it is pushed again. Locally it is being read, and its row says so.
+- **Two lists merge one hit each in turn**, the wanted model's first.
+- **A rebuild takes a source off its own collection only**: the previous model answers during it.
+- **1.11 recorded nowhere which sources it had read whole.** Locally, the previous model therefore answers for those read since the update.
+- **`VectorStore.read` promises no order**, and an empty sparse vector may come back as none: a server gives neither back.
+- **Core moves to 0.2.0**, and the component requires `>=0.2,<0.3` (§3.10).
+
+### 2026-12-30 — phase 3 of 1.12.0, as written
+
+- **Every model runs in a process of its own**, an external one too, with the sparse encoder beside it. The service writes what loading it takes on that process's input, the key among it, then its requests. It ends with its input, so with the service, even killed. One that dies, as when memory runs out, fails what it was asked, and starts again at the next call.
+- **What it gives back**: measured by `python -m cortex_memory.bench dropped`, whose first table is the service's.
+- **A model is what loading it takes**, the key included: two keys of one provider are two processes, which share a collection. An entry leaves with its model, and its key with it.
+- **A command always names its model.** One with other settings still asks for a `stop` for the two that every model shares: `CORTEX_MEMORY_SPARSE` and `CORTEX_MEMORY_QDRANT_URL`.
+- **The default model still loads when the service starts**: the command that started it is about to ask for it.
+- **A model that failed to load is tried again** 5 seconds later, at the next call: no `stop` is needed once the network is back.
+- **A collection's folder** is named by the start of its model's id and a hash, for Windows' 260 characters. `collection.json`, beside qdrant's files, says what it holds while it is closed.
+- **While 1.11's folder is copied**, a search waits 30 seconds, then is answered `503`, and says why.
+- **`--drop-stale` drops the collections that read none of the sources last**, but that of the command's model (§3.4 dropped every other model's). With several models, those are in use: a project's own sources keep its model's. After a change of model, the previous one's goes once every source has moved.
+- **A server's file** has one `[[model]]` table for each model, with its `sources`. A key is refused in it: `key_env` or `key_file` names where it is. One whose model fails holds back no source of another.
+- **`status` loads no model**, and gives each one's memory.
+
+### 2026-12-31 — after the first review of 1.12.0
+
+What a dropped model gives back, measured on the service's engine (`memory-bench dropped`): 94% on Linux, 96% on macOS, 94 to 95% on Windows. The review of the three phases then settled what follows.
+
+- **A call that names no model reaches no external one.** It is refused when the service's is external: *a call that names none gets the service's settings*, above, holds for a local model. A client of 1.12 always names its own; one of 1.11 is to be restarted.
+- **A caller finds the service again before each call.** An IDE's relay keeps the one it joined while it answers for itself, whatever its version, and joins or starts another once it is gone. It reads its key's file at each call.
+- **On a server too, a new model that failed to load is told, and the previous one does not stand in**: its sources stop answering, with the reason in their row, and the others go on. The previous one is not loaded for them. A model tried again after a failure counts as failed until it loads.
+- **A source never read holds back no search that another source can answer**: it is listed in `indexing`, and the search waits the 30 seconds for a model only when a source already read with it is asked for, or when no other answers.
+- **The folder of 1.11 goes at once, by a rename.** One found later beside the copies was written by a 1.11 that ran again, from an empty collection. A server takes from it each source that 1.11 recorded since the copy, as 1.11 served it, and drops from the copies what is no longer recorded. What another collection held of such a source at another commit is older, and goes too: 1.11's text answers until the next push, whatever the model wanted. When 1.11's model is external and not the one wanted now, nothing answers until then, and `status` and each search say that the source was not pushed again. What 1.11 itself pushed with two models stays in both collections: it does not record which one it served last, and to drop one could leave a source with no answer ([#486](https://github.com/xod-labs/cortex/issues/486)). When hybrid search was turned on or off meanwhile, one collection cannot hold both: the server keeps the one of the current setting, unless 1.11 recorded nothing. The sources of the other are to be pushed again, and `status` and each search say so until they are. Locally the copies stay, and their sources are read again. A collection is dropped the same way.
+- **`--drop-stale` keeps a collection that holds something of a source which none is known to hold whole**: after 1.11, that is every source until it is read again. Two projects that share all their sources still compete: the last one read keeps its collection.
+- **A client reads a server of 1.11**, whose `status` says less.

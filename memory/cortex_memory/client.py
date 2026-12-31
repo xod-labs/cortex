@@ -6,6 +6,7 @@ answers. Checking, starting and waiting happen under an exclusive lock that the 
 the service and the others join it. A ``service.json`` whose process is gone, or whose service does
 not answer ``status`` with its token and instance id, is stale: it is removed, and a service started.
 One whose service runs but is slow to answer is not: it holds the store, and none could replace it.
+A service of an older version, which an update leaves running, is stopped and replaced; a newer one is joined.
 
 With ``CORTEX_MEMORY_URL`` set, every command is that server's client, and nothing local starts.
 """
@@ -22,17 +23,20 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Dict, Optional
 
 import cortex_core
 
-from .settings import SECRETS, SETTINGS, Settings, model_settings
+from .engine import API_VERSION
+from .settings import SECRETS, SETTINGS, Settings, model_of, shared_settings
 from .sources import repository_root
 from .transport import opener
 
 START_TIMEOUT = 120.0
 STOP_TIMEOUT = 30.0
+LEAVE_TIMEOUT = 10.0                      # a service gives its record back, then closes the store
 POLL = 0.5
 PING_TIMEOUT = 5.0
 TIMEOUT = 408                             # a ClientError's status when a service is there, but slow
@@ -82,6 +86,7 @@ class Client:
         self.token = token
         self.index_token = index_token or token
         self.server = server
+        self.record: Dict[str, Any] = {}     # of a local service, what names it: its instance, its process
         try:
             self._opener = opener(self.base)
         except ValueError:                                       # an IPv6 address left open
@@ -147,6 +152,8 @@ def _alive(pid: int) -> bool:
             return False
         ctypes.windll.kernel32.CloseHandle(handle)
         return True
+    with contextlib.suppress(ChildProcessError):
+        os.waitpid(pid, os.WNOHANG)              # one that this process started, and that ended, is there until then
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -159,6 +166,7 @@ def _alive(pid: int) -> bool:
 def _answers(record: Dict[str, Any]) -> Optional[Client]:
     """The record's service, once it answered for it; a ``ClientError`` when it is there, but slow."""
     client = Client(f"http://127.0.0.1:{record.get('port')}", str(record.get("token", "")))
+    client.record = record
     try:
         status = client.request("GET", "/v1/status?brief=1", timeout=PING_TIMEOUT)
     except ClientError as error:
@@ -169,13 +177,34 @@ def _answers(record: Dict[str, Any]) -> Optional[Client]:
     return client if status.get("instance") == record.get("instance") else None
 
 
+def found_again(settings: Settings, client: Client, *, key: bool = False) -> Client:
+    """The service that ``client`` joined, once it answered for itself. One that is gone is joined, or started,
+    again; one that runs is kept, whatever its version, and slow, is given all but a ``key``."""
+    if settings.url:
+        return client
+    current = _record(settings) or {}            # a service that stops takes its record with it
+    if current.get("instance") == client.record.get("instance") and _alive(int(client.record.get("pid", 0))):
+        try:
+            if _answers(client.record) is not None:
+                return client
+        except ClientError:
+            if key:
+                raise
+            return client
+    return connect(settings)
+
+
 def _join(settings: Settings, *, locked: bool) -> Optional[Client]:
     record = _record(settings)
     if record is None:
         return None
     if _alive(int(record.get("pid", 0))):
         client = _answers(record)
-        if client is not None:
+        if client is not None and _older(record):
+            if not locked:
+                return None
+            _retire(settings, record)
+        elif client is not None:
             _compare(settings, record)
             return client
     if locked:                            # only the lock's holder removes it: a service may be starting
@@ -184,10 +213,25 @@ def _join(settings: Settings, *, locked: bool) -> Optional[Client]:
     return None
 
 
+def _older(record: Dict[str, Any]) -> bool:
+    """Whether the service speaks an earlier API: it would ignore what this command asks."""
+    api = record.get("api")
+    return not isinstance(api, int) or api < API_VERSION
+
+
+def _retire(settings: Settings, record: Dict[str, Any]) -> None:
+    """Stop an older service, and wait until it left the store. What it was indexing, the next one takes up."""
+    print(f"cortex-memory: the local service is an older version, {record.get('version')}: it is replaced", file=sys.stderr)
+    stop(settings)
+    deadline = time.time() + LEAVE_TIMEOUT
+    while _alive(int(record["pid"])) and time.time() < deadline:
+        time.sleep(0.1)
+
+
 def _compare(settings: Settings, record: Dict[str, Any]) -> None:
-    """Say that the service runs with another model than this command names; never replace it, since
-    an IDE may be using it."""
-    running, wanted = record.get("settings"), model_settings(settings)
+    """Say that the service runs with other settings than this command's, of those its models share; never
+    replace it, since an IDE may be using it."""
+    running, wanted = record.get("shared"), shared_settings(settings)  # 1.11 reads "settings": all of them
     if not isinstance(running, dict) or running == wanted:
         return
     names = {attr: var for attr, var, _, _ in SETTINGS}
@@ -214,7 +258,6 @@ def stop(settings: Settings) -> bool:
 
 
 def _spawn(settings: Settings) -> subprocess.Popen:
-    log = open(settings.home / "service.log", "ab")
     env = dict(os.environ, CORTEX_MEMORY_HOME=str(settings.home))
     for name in SECRETS:                  # a server's tokens, which would make a server of the service
         env.pop(name, None)
@@ -240,8 +283,9 @@ def _spawn(settings: Settings) -> subprocess.Popen:
         kwargs["creationflags"] = 0x00000008 | 0x00000200                    # DETACHED, NEW_PROCESS_GROUP
     else:
         kwargs["start_new_session"] = True
-    return subprocess.Popen([sys.executable, "-P", "-m", "cortex_memory", "serve"],
-                            stdin=subprocess.DEVNULL, stdout=log, stderr=log, env=env, **kwargs)
+    with open(settings.home / "service.log", "ab") as log:
+        return subprocess.Popen([sys.executable, "-P", "-m", "cortex_memory", "serve"],
+                                stdin=subprocess.DEVNULL, stdout=log, stderr=log, env=env, **kwargs)
 
 
 def local(settings: Settings) -> Client:
@@ -273,6 +317,14 @@ def local(settings: Settings) -> Client:
             tail = (settings.home / "service.log").read_text(encoding="utf-8", errors="replace")[-2000:]
         raise ClientError(0, f"the local service did not start; its log, {settings.home / 'service.log'}, "
                              f"ends with:\n{tail}")
+
+
+def named(settings: Settings) -> Dict[str, Any]:
+    """What a call says of its model: all that loading it takes. Its key goes to the service of this
+    machine alone, behind its token (§9). A server chooses its own, and is told none."""
+    if settings.url:
+        return {}
+    return {"model": {name: value for name, value in asdict(model_of(settings)).items() if value}}
 
 
 def connect(settings: Settings) -> Client:

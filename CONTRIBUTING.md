@@ -347,3 +347,5 @@ Cortex is released under the license stated in the repository root. By contribut
 > *"The greatest literary works are those that tell people what they already know."* — Oolon Colluphid
 >
 > Good documentation is the same. Thank you for keeping this project readable.
+
+⭐ If Cortex is useful to you, a star helps other people find it. It is for people only: GitHub forbids automated starring, so please don't have a bot do it. It has no effect on how a pull request is reviewed.

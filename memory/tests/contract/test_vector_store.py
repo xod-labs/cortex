@@ -2,7 +2,7 @@
 
 Parametrized over every backend: a new one is accepted when it passes this suite, nothing else.
 The reference store, and qdrant in its three modes — in memory and embedded when `qdrant-client`
-is installed, a server when `CORTEX_MEMORY_TEST_QDRANT_URL` names one.
+is installed, a server when `CORTEX_MEMORY_TEST_QDRANT_URL` names one. The folders of a service's index, one a collection.
 """
 
 import math
@@ -10,9 +10,12 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "memory"))
@@ -21,6 +24,7 @@ sys.path.insert(0, str(ROOT / "core"))
 from cortex_core.vectors import (RRF_K, Filter, InMemoryVectorStore, Match, Point, Query,  # noqa: E402
                                  SparseVector, VectorStore, VectorStoreError, cosine, list_depth)
 from cortex_memory.chunking import chunk_section                                         # noqa: E402
+from cortex_memory.folders import Folders                                                # noqa: E402
 from cortex_memory.testing import HashEmbedder, HashSparseEncoder                         # noqa: E402
 
 try:
@@ -37,6 +41,21 @@ def _embedded():
     return store
 
 
+def _folders():
+    folder = tempfile.mkdtemp(prefix="cortex-folders-")
+    store = Folders(Path(folder, "index"))
+    store._folder = folder
+    return store
+
+
+def _closed():
+    """The same, whose every store is closed between two calls."""
+    store = _folders()
+    call = store._call
+    store._call = lambda *args, **kwargs: (call(*args, **kwargs), store.rest(0.0))[0]
+    return store
+
+
 def _server():
     store = QdrantVectorStore(url=os.environ["CORTEX_MEMORY_TEST_QDRANT_URL"])
     for info in store.collections():
@@ -50,6 +69,7 @@ def _server():
 BACKENDS = [("in-memory", InMemoryVectorStore)]
 if QdrantVectorStore is not None:
     BACKENDS += [("qdrant-memory", lambda: QdrantVectorStore()), ("qdrant-embedded", _embedded)]
+    BACKENDS += [("folders", _folders), ("folders-closed", _closed)]
     if os.environ.get("CORTEX_MEMORY_TEST_QDRANT_URL"):
         BACKENDS.append(("qdrant-server", _server))
 # Each embedder with a tokenizer, for the window's contract.
@@ -75,6 +95,7 @@ class Contract:
     """Mixed into one TestCase per backend."""
 
     factory = None
+    name = ""
 
     def setUp(self):
         self.store = self.factory()
@@ -190,6 +211,39 @@ class Contract:
         self.assertEqual(sorted(listed), ["d", "e"])
         self.assertEqual(listed["d"]["text"], TEXTS["d"])
 
+    def test_read_fills_another_store_that_ranks_the_same(self):
+        self.store.upsert("c", [Point("dense-only", tuple(3 * x for x in EMBEDDER.embed_query("a gate")), None, {"source": "s1"})])
+        for name, factory in BACKENDS:
+            if (name, self.name) == ("qdrant-server", "qdrant-server"):
+                continue                                          # one server: its factory empties it
+            with self.subTest(into=name):
+                other = factory()
+                try:
+                    other.ensure_collection("copy", model_id=EMBEDDER.model_id, dimension=EMBEDDER.dimension, sparse=True)
+                    other.upsert("copy", list(self.store.read("c")))
+                    self.assertEqual(list(other.points("copy")), list(self.store.points("c")))
+                    for text in ("release gate version", TEXTS["d"], "zzqx"):
+                        for sparse in (True, False):
+                            mine, copied = (s.search(c, self.query(text, sparse), limit=6) for s, c in
+                                            ((self.store, "c"), (other, "copy")))
+                            self.assertEqual({h.id: h.sparse_rank for h in mine}, {h.id: h.sparse_rank for h in copied})
+                            for a, b in zip(mine, copied):                # position by position: two equal scores,
+                                self.assertEqual(a.sparse_rank, b.sparse_rank)      # to a float's end, may swap
+                                self.assertAlmostEqual(a.dense_score, b.dense_score, places=5)
+                                self.assertAlmostEqual(a.sparse_score or 0, b.sparse_score or 0, places=4)
+                finally:
+                    if hasattr(other, "close"):
+                        other.close()
+                    if hasattr(other, "_folder"):
+                        shutil.rmtree(other._folder, ignore_errors=True)
+
+    def test_read_filters_and_goes_past_a_page(self):
+        self.assertEqual({p.id for p in self.store.read("c", Filter((Match("source", "s2"),)))}, {"d", "e"})
+        self.store.upsert("c", [Point(f"m{i:03}", (1.0,) + (0.0,) * (EMBEDDER.dimension - 1), None, {"source": "many"})
+                                for i in range(600)])
+        read = list(self.store.read("c", Filter((Match("source", "many"),))))
+        self.assertEqual((len(read), len({p.id for p in read})), (600, 600))
+
     def test_a_model_mismatch_is_refused(self):
         with self.assertRaises(VectorStoreError):
             self.store.ensure_collection("c", model_id="other", dimension=EMBEDDER.dimension, sparse=True)
@@ -218,7 +272,7 @@ class Contract:
 
 for _name, _factory in BACKENDS:
     globals()[f"ContractTest_{_name.replace('-', '_')}"] = type(
-        f"ContractTest_{_name}", (Contract, unittest.TestCase), {"factory": staticmethod(_factory)})
+        f"ContractTest_{_name}", (Contract, unittest.TestCase), {"factory": staticmethod(_factory), "name": _name})
 
 
 class ReferenceSparseScoreTest(unittest.TestCase):
@@ -258,6 +312,35 @@ class ServerIndexesTest(unittest.TestCase):
         self.assertTrue(schema["source"].params.is_tenant)
         store.drop_collection("c")
         store.close()
+
+    def test_two_processes_that_make_the_same_collection_at_once_both_have_it(self):
+        stores = [_server(), QdrantVectorStore(url=os.environ["CORTEX_MEMORY_TEST_QDRANT_URL"])]
+        both = threading.Barrier(2)
+
+        def make(store, model):
+            look, looked = store._read, []
+
+            def read(name):                                                       # both look before either creates
+                found = look(name)
+                if not looked:
+                    looked.append(name)
+                    both.wait(10)
+                return found
+            with mock.patch.object(store, "_read", read):
+                store.ensure_collection("c", model_id=model, dimension=2, sparse=True)
+        with ThreadPoolExecutor(2) as pool:
+            list(pool.map(make, stores, ("m", "m")))
+            for number, store in enumerate(stores):
+                store.upsert("c", [Point(str(number), (1.0, 0.0), None, {})])
+            self.assertEqual([store.count("c") for store in stores], [2, 2])
+            stores[0].drop_collection("c")
+            made = [pool.submit(make, store, model) for store, model in zip(stores, ("m", "other"))]
+            failed = [str(each.exception()) for each in made if each.exception()]
+        self.assertEqual(len(failed), 1, "one of two models has the collection")
+        self.assertIn("vectors of two models are never compared", failed[0])
+        stores[0].drop_collection("c")
+        for store in stores:
+            store.close()
 
 
 class QdrantSparseScore:

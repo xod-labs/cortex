@@ -7,6 +7,28 @@ release note under [`changelog/`](changelog/).
 
 ## [Unreleased]
 
+## [1.12.0] - 2026-12-31 — They Are Not Parallel _(Released)_
+[Full notes](changelog/1.12.0.md)
+
+### Added
+- **A search no longer waits for an index** ([ADR-016 §9](docs/adr/ADR-016-memory-engine.md#9-amendments), [#431](https://github.com/xod-labs/cortex/issues/431)). `cortex-memory` waits 5 seconds at most for what it re-reads, then answers with the sources read whole, and `indexing` lists the others: how many chunks are done, and the time left. The index goes on in the background, in turns of about two seconds: an edit is found by the next search even while a large source is read, and a small source is ready before a large one.
+- **After a change of model, the previous one answers until the new one holds the source** ([ADR-016 §9](docs/adr/ADR-016-memory-engine.md#9-amendments)). `cortex-memory` moves source by source, and each hit names its `model`. On a server, a source moves at its next push, and `status` names those not pushed again. An external model never answers in place of another.
+- **Several models serve side by side** ([ADR-016 §9](docs/adr/ADR-016-memory-engine.md#9-amendments)). Each command of `cortex-memory` names its model to the service: two projects keep two models, with no `stop` between them. A model runs in a process of its own, loads when a call names it, and gives its memory back after 10 minutes unused. `status` says which are in memory, and what each takes.
+- **A server gives a source its own model**, with the file that `CORTEX_MEMORY_SOURCE_MODELS` names.
+- **`CORTEX_MEMORY_EMBEDDER_KEY_FILE`** names the file that holds an external embedder's key, for a program that sees no variable. The key is in no file of the service, no log and no answer.
+- **`VectorStore.read`** in `xodlabs-cortex-core` 0.2.0 gives back whole points, vectors included: a store is filled from another with nothing embedded again.
+- **Capability card `frameworks/nuxt.md`** ([#469](https://github.com/xod-labs/cortex/issues/469)): Nuxt 4.x practices covering per-route rendering modes, SSR data fetching, request-safe state, hydration mismatches, server routes and runtime config, conventions/modules/layers, error handling, and Vitest project testing.
+
+### Changed
+- **A changed section keeps answering with its old text until the new one is written.** An index used to delete every changed section first. One cut short, even in the middle of a section, is put right by the next.
+- **After an update, a command replaces the older `cortex-memory` service that still runs.** An IDE's relay joins the new one at its next call; restart the IDE, since a relay of 1.11 names no model, and is refused when the service's is external. [Updating from 1.11](docs/memory/README.md#updating-from-111) says the rest, the way back included.
+- **Each model's index has a folder of its own.** The first start after 1.11 copies the old folder, with nothing embedded again: about a minute for 9,000 chunks.
+- **`cortex-memory index --drop-stale` keeps the collections of the models that other projects use**: it drops those that no source was read with last.
+- **A model still loading after 30 seconds fails a search that no other model can answer, and is named.** The first download takes minutes; a local `cortex-memory index` still waits for it. One that failed to load says why, and the previous model does not answer in its place.
+
+### Fixed
+- **Two pushes that make the same collection of a qdrant server at once both succeed** ([#461](https://github.com/xod-labs/cortex/issues/461)). The second one failed with `409`.
+
 ## [1.11.2] - 2026-12-30 — Restoring Normality _(Released)_
 [Full notes](changelog/1.11.2.md)
 

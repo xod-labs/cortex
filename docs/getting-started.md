@@ -400,7 +400,7 @@ Capabilities live in `cortex/agents/capabilities/`. To add a *new* capability to
 ```
 cortex/agents/capabilities/
 ├── languages/       php.md, typescript.md
-├── frameworks/      symfony.md, vue.md, starlight.md
+├── frameworks/      symfony.md, vue.md, nuxt.md, starlight.md
 ├── infrastructure/  docker.md, kubernetes.md
 ├── databases/       mysql.md, postgresql.md, mongodb.md
 ├── search/          opensearch.md

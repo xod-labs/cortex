@@ -80,6 +80,7 @@ An ADR delivered in several steps adds:
 | [ADR-014](ADR-014-ide-modes.md) | The IDE modes — a bootstrap rendered from the resolution, and access to the store for each tool | Implemented | 2026-11-20 |
 | [ADR-015](ADR-015-release-origin.md) | Where a release comes from — a signed `SHA256SUMS`, checked by `cortex self-update` | Implemented | 2026-11-28 |
 | [ADR-016](ADR-016-memory-engine.md) | The memory engine — a `VectorStore`, an `Embedder`, and the `cortex-memory` component that runs them | Implemented | 2026-12-28 |
+| [ADR-017](ADR-017-memory-entry.md) | The memory entry — `cortex mcp`, `cortex search`, and where a search goes | Accepted | 2026-12-30 |
 
 ## Authoring an ADR
 

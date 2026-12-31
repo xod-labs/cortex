@@ -312,5 +312,14 @@ class AnswersTest(unittest.TestCase):
         self.assertEqual(sum(model == "judge" for model, _ in calls), 9)
 
 
+class DroppedTest(unittest.TestCase):
+    def test_the_memory_of_the_process_is_read_on_each_system(self):
+        from cortex_memory.bench import dropped
+        before = dropped.resident()
+        held = bytearray(os.urandom(1024)) * (64 * 1024)
+        self.assertGreater(dropped.resident() - before, 0.8 * len(held))
+        self.assertEqual(dropped.kept(100, 1100, 350), 25)
+
+
 if __name__ == "__main__":
     unittest.main()
