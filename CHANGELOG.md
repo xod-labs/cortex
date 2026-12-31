@@ -17,6 +17,7 @@ release note under [`changelog/`](changelog/).
 - **A server gives a source its own model**, with the file that `CORTEX_MEMORY_SOURCE_MODELS` names.
 - **`CORTEX_MEMORY_EMBEDDER_KEY_FILE`** names the file that holds an external embedder's key, for a program that sees no variable. The key is in no file of the service, no log and no answer.
 - **`VectorStore.read`** in `xodlabs-cortex-core` 0.2.0 gives back whole points, vectors included: a store is filled from another with nothing embedded again.
+- **Capability card `frameworks/nuxt.md`** ([#469](https://github.com/xod-labs/cortex/issues/469)): Nuxt 4.x practices covering per-route rendering modes, SSR data fetching, request-safe state, hydration mismatches, server routes and runtime config, conventions/modules/layers, error handling, and Vitest project testing.
 
 ### Changed
 - **A changed section keeps answering with its old text until the new one is written.** An index used to delete every changed section first. One cut short, even in the middle of a section, is put right by the next.

@@ -1,8 +1,8 @@
 # Vue — Best Practices
 
-> Covers Vue 2 (2.7+) and Vue 3, and Nuxt on top. Version-specific tooling differs (see **Testing** and
-> **Migration**); the principles don't. Load with `languages/typescript.md` and, for tests,
-> `testing/component-testing.md` + `testing/e2e-testing.md`.
+> Covers Vue 2 (2.7+) and Vue 3. Version-specific tooling differs (see **Testing** and
+> **Migration**); the principles don't. Load with `languages/typescript.md`, for Nuxt apps
+> [`nuxt.md`](nuxt.md), and, for tests, `testing/component-testing.md` + `testing/e2e-testing.md`.
 
 ## 🏛️ Fundamental principles
 
