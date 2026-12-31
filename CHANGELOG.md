@@ -22,6 +22,9 @@ release note under [`changelog/`](changelog/).
 - **`cortex-memory index --drop-stale` keeps the collections of the models that other projects use**: it drops those that no source was read with last.
 - **A model still loading after 30 seconds fails a search that no other model can answer, and is named.** The first download takes minutes; a local `cortex-memory index` still waits for it. One that failed to load says why, and the previous model does not answer in its place.
 
+### Fixed
+- **Two pushes that make the same collection of a qdrant server at once both succeed** ([#461](https://github.com/xod-labs/cortex/issues/461)). The second one failed with `409`.
+
 ## [1.11.2] - 2026-12-30 — Restoring Normality _(Released)_
 [Full notes](changelog/1.11.2.md)
 

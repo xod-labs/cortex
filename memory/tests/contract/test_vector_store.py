@@ -10,9 +10,12 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "memory"))
@@ -309,6 +312,35 @@ class ServerIndexesTest(unittest.TestCase):
         self.assertTrue(schema["source"].params.is_tenant)
         store.drop_collection("c")
         store.close()
+
+    def test_two_processes_that_make_the_same_collection_at_once_both_have_it(self):
+        stores = [_server(), QdrantVectorStore(url=os.environ["CORTEX_MEMORY_TEST_QDRANT_URL"])]
+        both = threading.Barrier(2)
+
+        def make(store, model):
+            look, looked = store._read, []
+
+            def read(name):                                                       # both look before either creates
+                found = look(name)
+                if not looked:
+                    looked.append(name)
+                    both.wait(10)
+                return found
+            with mock.patch.object(store, "_read", read):
+                store.ensure_collection("c", model_id=model, dimension=2, sparse=True)
+        with ThreadPoolExecutor(2) as pool:
+            list(pool.map(make, stores, ("m", "m")))
+            for number, store in enumerate(stores):
+                store.upsert("c", [Point(str(number), (1.0, 0.0), None, {})])
+            self.assertEqual([store.count("c") for store in stores], [2, 2])
+            stores[0].drop_collection("c")
+            made = [pool.submit(make, store, model) for store, model in zip(stores, ("m", "other"))]
+            failed = [str(each.exception()) for each in made if each.exception()]
+        self.assertEqual(len(failed), 1, "one of two models has the collection")
+        self.assertIn("vectors of two models are never compared", failed[0])
+        stores[0].drop_collection("c")
+        for store in stores:
+            store.close()
 
 
 class QdrantSparseScore:
