@@ -264,8 +264,8 @@ if "serve" in sys.orig_argv:
 
     def test_the_service_stops_once_idle_never_while_it_works(self):
         script = ("import sys; from cortex_memory import engine, service, settings; engine.REFRESH_WAIT = engine.REFRESH_LEAST = 0.2; "
-                  "sys.exit(service.serve(settings.load(), idle=2.0))")
-        self.env["CORTEX_MEMORY_TESTING_DELAY"] = "4"
+                  "sys.exit(service.serve(settings.load(), idle=5.0))")
+        self.env["CORTEX_MEMORY_TESTING_DELAY"] = "8"
         source = {"id": "s", "kind": "local", "root": str(self.project), "ref": "local:s"}
         for path, status, body in (("index", 202, {"project": str(self.project), "sources": [source]}),
                                    ("search", 200, {"query": "a question", "sources": [source]})):      # it answers, and reads on

@@ -703,6 +703,8 @@ class Engine:
             elif source is None or not (collection or self.server):
                 continue                                         # never pushed, or being read: nothing to search
             found = answering[collection] = self._answering(collection, wanted) if collection else None
+            if found and not found.loaded and not wanted.broken:     # not loaded for one that failed, and is back since
+                found.start().wait(began + MODEL_WAIT - time.monotonic())
             if found and found.loaded and not wanted.broken:
                 asked.setdefault(collection, {})[source.id, source.ref] = (source, role, alias)
                 first |= {collection} & {wanted.collection}
@@ -822,7 +824,8 @@ class Engine:
                     else "nothing reads it any more" if self.server
                     else "`cortex-memory index --drop-stale` drops it"))
         data["warnings"] += [f"{entry.id} did not load, and its sources do not answer — {entry.failure}" for entry in
-                             list(self.models.values()) if entry is not named and entry.broken and entry.collection in needed]
+                             list(self.models.values()) if entry is not named and entry.broken
+                             and entry.collection in needed | {row[-1].collection for row in wired}]
         there, gone = {info.name for info in infos}, self._without_text()
         for source, role, alias, wanted in wired or known:
             lost, (source, collection) = gone.get(source.id), self._place(source, holdings, wanted)

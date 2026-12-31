@@ -434,6 +434,28 @@ class ServerTest(ChangeCase):
                 mock.patch.object(engine_module, "REFRESH_WAIT", 5.0):
             self.assertEqual(self.found(changed, {"id": "slow"}), ({"slow": {FIRST}}, {}))
 
+    def test_a_model_that_is_back_during_a_search_hides_no_source(self):
+        """The previous model is not loaded for one that failed: once that one is back, it is."""
+        self.pushed(self.service(server=True), "slow", guide(5))
+        changed = self.service(64, server=True)
+        self.pushed(changed, "rules", RULES)
+        changed.default.rest(0.0)
+        with mock.patch.object(engine_module, "build_embedder", side_effect=EmbedderError("no network")):
+            changed.default.start().wait()
+        changed.default._again = 0.0
+        with mock.patch.multiple(engine_module, build_embedder=lambda *given: time.sleep(1) or built(*given), REFRESH_WAIT=0.2):
+            self.assertEqual(self.found(changed, {"id": "rules"}, {"id": "slow"}, query="a merge is a release"),
+                             ({"rules": {SECOND}, "slow": {FIRST}}, {}))
+
+    def test_status_names_a_model_that_failed_for_a_source_never_pushed(self):
+        write(self.base, {"models.toml": '[[model]]\nsources = ["rules"]\nembedder = "testing"\nwindow = 64\n'})
+        engine = self.service(server=True, CORTEX_MEMORY_SOURCE_MODELS=str(self.base / "models.toml"))
+        with mock.patch.object(engine_module, "build_embedder", side_effect=EmbedderError("no network")):
+            engine._entry(engine.source_models["rules"]).start().wait()
+        warned, = engine.status([{"id": "rules"}])["warnings"]
+        self.assertIn(f"{SECOND} did not load", warned)
+        self.assertEqual(engine.status([{"id": "other"}])["warnings"], [], "it is none of this one's")
+
     def test_a_push_to_1_11_since_is_what_answers_until_the_next(self):
         write(self.base, {"models.toml": '[[model]]\nsources = ["rules"]\nembedder = "testing"\nwindow = 64\n'})
         own = {"CORTEX_MEMORY_SOURCE_MODELS": str(self.base / "models.toml")}

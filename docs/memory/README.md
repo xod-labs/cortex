@@ -303,6 +303,10 @@ meanwhile, some of a server's sources are to be pushed again: `status` names the
 1.11 meanwhile, `status` names none, and the index refuses each push until the setting is put back
 ([#484](https://github.com/xod-labs/cortex/issues/484)).
 
+A source that 1.11 itself was given with two models, one after the other, keeps the text of each. If 1.12 reads it with
+the first, it answers with that older text until the next push
+([#486](https://github.com/xod-labs/cortex/issues/486)).
+
 ## Versions
 
 `xodlabs-cortex-memory` and `xodlabs-cortex-core` each carry their own semver version, separate from
